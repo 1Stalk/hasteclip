@@ -40,6 +40,7 @@ mod feedback;
 mod filmstrip;
 mod free_up;
 mod logfile;
+mod long_clip_ui;
 mod game_events;
 mod games;
 mod osu_plays;
@@ -549,7 +550,8 @@ const TOAST_FOR: Duration = Duration::from_millis(3200);
 struct App {
     pub(crate) page: Page,
     rec_state: RecState,
-    /// When the recording, and the stream, started (for their timers).
+    /// When the replay buffer / long clip, recording, and stream started.
+    clip_started: Option<Instant>,
     rec_started: Option<Instant>,
     stream_started: Option<Instant>,
     /// How each place streamed to is doing, shared with the stream, and what
@@ -843,6 +845,11 @@ impl App {
         sound::preload(&settings.save_sound.sound);
         store::set_library(&settings.output_dir);
         let recovered = capture::output::recover_unfinished(&settings.output_dir);
+        if let Some(ref custom_dir) = settings.long_clip.buffer_dir
+            && custom_dir != &settings.output_dir
+        {
+            capture::long_clip::cleanup_buffers(custom_dir);
+        }
         let saved_settings = settings.to_json();
         let mut clips = clips::scan(&settings.output_dir);
         if store::restore_edit_dates(&clips) > 0 {
@@ -894,6 +901,7 @@ impl App {
         let mut app = Self {
             page: Page::Clips,
             rec_state: RecState::default(),
+            clip_started: None,
             rec_started: None,
             stream_started: None,
             stream_status: capture::stream::Status::new(),
@@ -1072,10 +1080,12 @@ impl App {
         // editor can be checked without clicking through the library.
         if let Some(clip) = std::env::var_os("HASTECLIP_OPEN_EDITOR") {
             app.settings.auto_start_buffer = false;
+            app.settings.long_clip.auto_start = false;
             app.open_editor(PathBuf::from(clip));
         }
         if let Some(clip) = std::env::var_os("HASTECLIP_OPEN_VIEWER") {
             app.settings.auto_start_buffer = false;
+            app.settings.long_clip.auto_start = false;
             app.open_viewer(PathBuf::from(clip));
         }
         // Dev aid: `HASTECLIP_DEMO_RENDER=<clip>` shows the library with a save
@@ -1083,6 +1093,7 @@ impl App {
         // Point HASTECLIP_LIBRARY at a scratch folder holding a copy of the clip.
         if let Some(dir) = std::env::var_os("HASTECLIP_LIBRARY") {
             app.settings.auto_start_buffer = false;
+            app.settings.long_clip.auto_start = false;
             app.settings.output_dir = PathBuf::from(dir);
             // A demo's deletes are for good: the copy it runs on goes away
             // anyway, and nothing should land in the real Bin.
@@ -1180,8 +1191,13 @@ impl App {
         app.start_key_tap();
         // Never miss a moment: arm the buffer on launch (unless it can't work
         // yet, or the permissions screen is up: it starts when that closes).
-        if app.settings.auto_start_buffer && !open_sources && !open_review && !app.setup_open && app.permission != capture::Permission::Denied {
-            app.start_clipping_at_launch();
+        let auto_start = if app.settings.long_clip.enabled { app.settings.long_clip.auto_start } else { app.settings.auto_start_buffer };
+        if auto_start && !open_sources && !open_review && !app.setup_open && app.permission != capture::Permission::Denied {
+            if app.settings.long_clip.enabled {
+                app.start_replay_buffer();
+            } else {
+                app.start_clipping_at_launch();
+            }
         }
         if demo::on() && demo::clipping_from_start() {
             app.start_replay_buffer();
@@ -2069,7 +2085,7 @@ impl App {
         self.pump_capture_events();
         self.follow_sessions();
         self.follow_steam();
-        let capturing = games::Capturing { buffer: self.rec_state.clipping.then_some(self.settings.replay_seconds), record: self.rec_state.recording };
+        let capturing = games::Capturing { buffer: self.rec_state.clipping.then_some(self.settings.active_replay_seconds()), record: self.rec_state.recording };
         self.games.set(capturing, &self.listed_apps());
         self.games.events.set_options(self.settings.game_details.then(|| self.settings.game_titles.clone()));
         let armed = (self.rec_state.clipping && self.recording_shortcut.is_none()).then(|| service::Armed {
@@ -2515,11 +2531,13 @@ impl App {
             return;
         };
         ui.add_space(4.0);
-        let recording = self.rec_state.recording || self.rec_state.streaming;
+        let recording = self.rec_state.recording || self.rec_state.streaming || (self.rec_state.clipping && self.settings.long_clip.enabled);
         let tip = if self.rec_state.streaming {
             format!("HasteClip {version} is ready. It installs when you quit, or restart once your stream is over.")
-        } else if recording {
+        } else if self.rec_state.recording {
             format!("HasteClip {version} is ready. It installs when you quit, or restart once your recording is done.")
+        } else if recording {
+            format!("HasteClip {version} is ready. It installs when you quit, or restart once long clip stops.")
         } else if self.rec_state.clipping {
             let after = if self.settings.auto_start_buffer { "starts again, empty" } else { "stops" };
             format!("HasteClip {version} is ready. Click to restart into it now (clipping {after}), or it installs when you quit.")
@@ -3139,7 +3157,8 @@ impl App {
             self.frame_size = None;
         }
         if mode == capture::Mode::ReplayBuffer {
-            self.capturing_replay = Some(self.settings.replay_seconds);
+            capture::long_clip::configure(long_clip_ui::to_capture_config(&self.settings.long_clip));
+            self.capturing_replay = Some(self.settings.active_replay_seconds());
         }
         self.service.start(mode, self.encode_settings());
         // Optimistic state; a State/Error event confirms or corrects it.
@@ -3147,7 +3166,7 @@ impl App {
         match mode {
             capture::Mode::Record => self.rec_started = Some(Instant::now()),
             capture::Mode::Stream => self.stream_started = Some(Instant::now()),
-            capture::Mode::ReplayBuffer => {}
+            capture::Mode::ReplayBuffer => self.clip_started = Some(Instant::now()),
         }
     }
 
@@ -3232,7 +3251,7 @@ impl App {
         match mode {
             capture::Mode::Record => self.rec_started = None,
             capture::Mode::Stream => self.stream_started = None,
-            capture::Mode::ReplayBuffer => {}
+            capture::Mode::ReplayBuffer => self.clip_started = None,
         }
     }
 
@@ -3253,7 +3272,7 @@ impl App {
     /// Pause while Steam records is on, and can work: never in a test
     /// instance or a demo.
     fn steam_pause_on(&self) -> bool {
-        self.settings.pause_for_steam && self.persist_settings && self.demo.is_none()
+        !self.settings.long_clip.enabled && self.settings.pause_for_steam && self.persist_settings && self.demo.is_none()
     }
 
     /// Start clipping as "Start clipping when HasteClip opens" does: now,
@@ -3366,9 +3385,10 @@ impl App {
     /// The replay length reaches a running replay buffer right away. Not
     /// cleared while idle: the next start sends its own.
     fn sync_capture_settings(&mut self) {
-        if self.rec_state.clipping && self.capturing_replay != Some(self.settings.replay_seconds) {
-            self.service.set_replay_seconds(self.settings.replay_seconds);
-            self.capturing_replay = Some(self.settings.replay_seconds);
+        let secs = self.settings.active_replay_seconds();
+        if self.rec_state.clipping && self.capturing_replay != Some(secs) {
+            self.service.set_replay_seconds(secs);
+            self.capturing_replay = Some(secs);
         }
     }
 
@@ -3426,6 +3446,11 @@ impl App {
                 Evt::State(running) => {
                     let new = RecState::of(running);
                     // Timed from when each started (as it was asked, if it was).
+                    if !new.clipping {
+                        self.clip_started = None;
+                    } else if self.clip_started.is_none() {
+                        self.clip_started = Some(Instant::now());
+                    }
                     if !new.recording {
                         self.rec_started = None;
                     } else if self.rec_started.is_none() {

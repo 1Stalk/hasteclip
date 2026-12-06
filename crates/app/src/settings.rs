@@ -1639,6 +1639,9 @@ pub struct RecordSettings {
     pub replay_seconds: u32,
     /// Start the replay buffer as soon as the app opens, so you never miss a moment.
     pub auto_start_buffer: bool,
+    /// Experimental disk-backed Long clip rolling buffer settings.
+    #[serde(default, skip_serializing_if = "crate::long_clip_ui::LongClipCfg::is_default")]
+    pub long_clip: crate::long_clip_ui::LongClipCfg,
     /// A new install still has to start with the computer
     /// ([`crate::autostart::new_install`]): set on the first launch with no
     /// settings saved (see [`RecordSettings::load`]), kept while the copy
@@ -1787,6 +1790,7 @@ impl Default for RecordSettings {
 
             replay_seconds: 60,
             auto_start_buffer: true,
+            long_clip: Default::default(),
             autostart_pending: false,
             record_sessions: false,
             pause_for_steam: false,
@@ -2042,6 +2046,11 @@ impl RecordSettings {
     /// The size recordings are made at.
     pub fn video_size(&self) -> capture::VideoSize {
         capture::VideoSize { short_side: self.resolution.short_side(), shape: self.capture_shape(), exact: self.resolution.exact() }
+    }
+
+    /// Active rolling buffer length: Long clip's when enabled, else Clipping's.
+    pub fn active_replay_seconds(&self) -> u32 {
+        if self.long_clip.enabled { self.long_clip.seconds } else { self.replay_seconds }
     }
 
     /// Where the screen's picture goes in the video, for the capture: its

@@ -370,7 +370,7 @@ pub fn prebuild(ctx: &egui::Context, source: &Path) {
             for source in rx {
                 // The same numbers a player opening it uses.
                 let Ok(info) = media::probe(&source) else { continue };
-                if !needs_proxy(&info) {
+                if !needs_proxy(&info) || info.duration > 3600.0 {
                     continue;
                 }
                 let total = (info.duration * info.fps).floor() as usize;

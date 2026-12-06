@@ -35,6 +35,7 @@ pub mod output;
 /// changes (the app's player; "Listen" outside Linux).
 pub mod sound_output;
 pub mod layers;
+pub mod long_clip;
 pub mod preview;
 pub mod webcam;
 pub mod sources;

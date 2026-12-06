@@ -2466,13 +2466,15 @@ fn number_typing(t: &str, point: bool, minus: bool) -> String {
         .collect()
 }
 
-/// A length in short words, for a range: "5 s", "10 min", "1 h".
+/// A length in short words, for a range: "5 s", "10 min", "1 h", "7 d".
 fn length_short(secs: f64) -> String {
     let s = secs.round() as u64;
     if s < 60 {
         format!("{s} s")
     } else if s < 3600 {
         format!("{} min", s / 60)
+    } else if s >= 86_400 && s.is_multiple_of(86_400) {
+        format!("{} d", s / 86_400)
     } else {
         format!("{} h", s / 3600)
     }

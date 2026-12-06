@@ -48,12 +48,13 @@ pub(crate) struct Outputs<C> {
     /// done).
     file: Option<PathBuf>,
     replay_seconds: u32,
+    replay_is_long: bool,
     container_ext: String,
 }
 
 impl<C: Capture> Outputs<C> {
     pub(crate) fn new() -> Self {
-        Self { session: None, running: Running::default(), file: None, replay_seconds: 60, container_ext: "mp4".into() }
+        Self { session: None, running: Running::default(), file: None, replay_seconds: 60, replay_is_long: false, container_ext: "mp4".into() }
     }
 
     pub(crate) fn running(&self) -> Running {
@@ -107,8 +108,20 @@ impl<C: Capture> Outputs<C> {
         let send = move |c: Command| tx.send(c).map_err(|_| anyhow!("the capture stopped unexpectedly"));
         match mode {
             Mode::ReplayBuffer => {
-                self.replay_seconds = s.replay_seconds;
-                send(Command::Replay(Some(s.replay_seconds as f64)))
+                if let Some(cfg) = crate::long_clip::current_config() {
+                    self.replay_is_long = true;
+                    self.replay_seconds = cfg.window_secs;
+                    let buffer_base = cfg.buffer_dir.unwrap_or_else(|| s.output_dir.clone());
+                    send(Command::LongClip(Some(crate::long_clip::StartConfig {
+                        buffer_base,
+                        ext: self.container_ext.clone(),
+                        window_secs: cfg.window_secs as f64,
+                    })))
+                } else {
+                    self.replay_is_long = false;
+                    self.replay_seconds = s.replay_seconds;
+                    send(Command::Replay(Some(s.replay_seconds as f64)))
+                }
             }
             Mode::Record => {
                 std::fs::create_dir_all(&s.output_dir)?;
@@ -144,7 +157,12 @@ impl<C: Capture> Outputs<C> {
             let tx = session.writer().clone();
             match mode {
                 Mode::ReplayBuffer => {
-                    let _ = tx.send(Command::Replay(None));
+                    if self.replay_is_long {
+                        self.replay_is_long = false;
+                        let _ = tx.send(Command::LongClip(None));
+                    } else {
+                        let _ = tx.send(Command::Replay(None));
+                    }
                 }
                 Mode::Stream => {
                     let _ = tx.send(Command::Stream(None));
@@ -208,6 +226,9 @@ impl<C: Capture> Outputs<C> {
     pub(crate) fn save_clip(&mut self, dir: &Path, seconds: Option<u32>) -> Result<crate::PendingClip> {
         let session = self.session.as_ref().filter(|_| self.running.replay).context("clipping isn't running")?;
         std::fs::create_dir_all(dir)?;
+        if self.replay_is_long {
+            return crate::long_clip::request_save(session.writer(), dir, &self.container_ext, seconds);
+        }
         writer::request_clip(session.writer(), dir, &self.container_ext, clip_seconds(self.replay_seconds, seconds))
     }
 
@@ -215,7 +236,8 @@ impl<C: Capture> Outputs<C> {
     pub(crate) fn set_replay_seconds(&mut self, seconds: u32) {
         self.replay_seconds = seconds;
         if let Some(session) = self.session.as_ref().filter(|_| self.running.replay) {
-            let _ = session.writer().send(Command::SetWindow(seconds as f64));
+            let cmd = if self.replay_is_long { Command::SetLongClipWindow(seconds as f64) } else { Command::SetWindow(seconds as f64) };
+            let _ = session.writer().send(cmd);
         }
     }
 }

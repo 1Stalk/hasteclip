@@ -21,7 +21,7 @@ pub fn in_progress(file: &Path) -> PathBuf {
 
 /// A leading dot hides a folder on macOS and Linux; Windows needs it marked.
 #[cfg_attr(not(windows), allow(unused_variables))]
-fn mark_hidden(path: &Path) {
+pub(crate) fn mark_hidden(path: &Path) {
     #[cfg(windows)]
     {
         use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW};
@@ -42,18 +42,23 @@ fn mark_hidden(path: &Path) {
 /// being written, so its file can't be relied on to exist yet).
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub(crate) fn new_clip_path(dir: &Path, ext: &str) -> PathBuf {
-    static LAST: std::sync::Mutex<Option<(String, u32)>> = std::sync::Mutex::new(None);
+    new_stamped_path(dir, "clip", ext)
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub(crate) fn new_stamped_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    static LAST: std::sync::Mutex<Option<(String, String, u32)>> = std::sync::Mutex::new(None);
     let ts = timestamp();
     let mut last = LAST.lock().unwrap();
     let mut n = match &*last {
-        Some((t, n)) if *t == ts => n + 1,
+        Some((p, t, n)) if p == prefix && *t == ts => n + 1,
         _ => 1,
     };
     loop {
-        let name = if n == 1 { format!("clip_{ts}.{ext}") } else { format!("clip_{ts}-{n}.{ext}") };
+        let name = if n == 1 { format!("{prefix}_{ts}.{ext}") } else { format!("{prefix}_{ts}-{n}.{ext}") };
         let path = dir.join(name);
         if !path.exists() && !dir.join(WRITING).join(path.file_name().unwrap_or_default()).exists() {
-            *last = Some((ts, n));
+            *last = Some((prefix.to_owned(), ts, n));
             return path;
         }
         n += 1;

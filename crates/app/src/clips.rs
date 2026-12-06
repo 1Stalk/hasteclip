@@ -70,7 +70,11 @@ impl Clip {
     /// on an edited copy).
     fn own_timestamp(&self) -> Option<NaiveDateTime> {
         let stem = self.path.file_stem()?.to_string_lossy().into_owned();
-        let ts = stem.strip_prefix("clip_").or_else(|| stem.strip_prefix("recording_")).or_else(|| stem.strip_prefix("screenshot_"))?;
+        let ts = stem
+            .strip_prefix("clip_")
+            .or_else(|| stem.strip_prefix("longclip_"))
+            .or_else(|| stem.strip_prefix("recording_"))
+            .or_else(|| stem.strip_prefix("screenshot_"))?;
         NaiveDateTime::parse_from_str(ts.get(..19)?, "%Y-%m-%d_%H-%M-%S").ok()
     }
 
@@ -387,6 +391,8 @@ pub fn day_label(day: NaiveDate) -> String {
 pub fn title_for_stem(stem: &str) -> String {
     let (kind, rest) = if let Some(r) = stem.strip_prefix("clip_") {
         ("", r)
+    } else if let Some(r) = stem.strip_prefix("longclip_") {
+        ("Long clip ", r)
     } else if let Some(r) = stem.strip_prefix("recording_") {
         ("Recording ", r)
     } else if let Some(r) = stem.strip_prefix("screenshot_") {
@@ -498,6 +504,7 @@ mod tests {
     #[test]
     fn titles_and_names() {
         assert_eq!(title_for_stem("clip_2026-10-01_14-51-01"), "14:51:01");
+        assert_eq!(title_for_stem("longclip_2026-10-01_14-51-01"), "Long clip 14:51:01");
         assert_eq!(title_for_stem("recording_2026-10-01_14-51-01"), "Recording 14:51:01");
         assert_eq!(title_for_stem("screenshot_2026-10-01_14-51-01 (2)"), "Screenshot 14:51:01 (2)");
         assert_eq!(title_for_stem("clip_2026-10-01_14-51-01 (edit)"), "14:51:01 (edit)");

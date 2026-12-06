@@ -52,6 +52,14 @@ impl Layout {
         self.audio_formats.len()
     }
 
+    pub(crate) fn audio_titles(&self) -> &[String] {
+        &self.audio_titles
+    }
+
+    pub(crate) fn comment(&self) -> &str {
+        &self.comment
+    }
+
     /// One more audio track, at the end.
     pub(crate) fn add_track(&mut self, title: String, format: TrackFormat) {
         self.audio_titles.push(title);

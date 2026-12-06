@@ -57,7 +57,10 @@ pub struct AacPacket {
 const PACKET_FRAMES: i64 = 1024;
 
 /// How long an AAC packet's sound lasts (1024 samples).
-const PACKET_SECS: f64 = PACKET_FRAMES as f64 / RATE as f64;
+pub(crate) const PACKET_SECS: f64 = PACKET_FRAMES as f64 / RATE as f64;
+
+/// Longest time a closing recording/segment waits for its audio tracks.
+pub(crate) const SOUND_WAIT: Duration = Asked::WAIT;
 
 /// One AAC-LC packet of silence, 48 kHz stereo: what a track that starts
 /// partway through a clip starts with. Any AAC-LC decoder takes it, whichever
@@ -116,7 +119,7 @@ fn mix_tag(roles: &[Role]) -> String {
 /// The tracks a file of `layout`'s, with tracks `roles`, has when it's of
 /// the tracks `picks` alone (in that order): its layout, and where each of
 /// the capture's tracks is in it, if it is.
-fn file_layout(layout: &Layout, roles: &[Role], picks: &[usize]) -> (Layout, Vec<Option<usize>>) {
+pub(crate) fn file_layout(layout: &Layout, roles: &[Role], picks: &[usize]) -> (Layout, Vec<Option<usize>>) {
     let tag = mix_tag(&picks.iter().map(|&k| roles[k]).collect::<Vec<_>>());
     let mut place = vec![None; roles.len()];
     for (i, &k) in picks.iter().enumerate() {
@@ -126,7 +129,7 @@ fn file_layout(layout: &Layout, roles: &[Role], picks: &[usize]) -> (Layout, Vec
 }
 
 /// The tracks a recording has: those the capture started with.
-fn recording_tracks(roles: &[Role]) -> Vec<usize> {
+pub(crate) fn recording_tracks(roles: &[Role]) -> Vec<usize> {
     (0..roles.len()).filter(|&k| matches!(roles[k], Role::Mix | Role::Own { late: false, .. } | Role::Rest)).collect()
 }
 
@@ -198,6 +201,9 @@ pub(crate) enum Command {
     /// Start clipping, keeping this many seconds (`Some`), or stop and let
     /// go of what's kept (`None`).
     Replay(Option<f64>),
+    LongClip(Option<crate::long_clip::StartConfig>),
+    SetLongClipWindow(f64),
+    SaveLongClip { out: PathBuf, seconds: Option<f64>, done: Sender<Result<PathBuf>> },
     /// Start recording into this file (hidden, partial: the caller gives it
     /// its name once it's done).
     Record(PathBuf),
@@ -278,11 +284,12 @@ impl Writer {
 
 fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, fps: u32) -> Result<()> {
     let mut ring: Option<Ring> = None;
+    let mut long_ring: Option<crate::long_clip::DiskRing> = None;
     let mut asked = Asked::default();
     let mut recording: Option<Recording> = None;
     let mut stream: Option<Sink> = None;
     let mut saves: Vec<JoinHandle<()>> = Vec::new();
-    let mut save = |ask: Ask, items: Vec<(f64, Media)>, layout: &Layout, roles: &[Role]| {
+    let save = |saves: &mut Vec<JoinHandle<()>>, ask: Ask, items: Vec<(f64, Media)>, layout: &Layout, roles: &[Role]| {
         let (layout, roles) = (layout.clone(), roles.to_vec());
         // Writing happens off this thread so the ring keeps filling.
         saves.push(thread::spawn(move || {
@@ -293,7 +300,10 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
     loop {
         // While a clip waits for its sound, or a recording that's ending
         // does, wake when it stops waiting even if nothing comes.
-        let wake = [asked.until(), recording.as_ref().and_then(Recording::until)].into_iter().flatten().min();
+        let wake = [asked.until(), recording.as_ref().and_then(Recording::until), long_ring.as_ref().and_then(crate::long_clip::DiskRing::until)]
+            .into_iter()
+            .flatten()
+            .min();
         let cmd = match wake {
             None => rx.recv().map(Some).map_err(|_| ()),
             Some(until) => match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -315,6 +325,9 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
                 if !matches!(m, Media::Stream(_)) {
                     if let Some(r) = &mut recording {
                         r.push(&m, fps);
+                    }
+                    if let Some(lr) = &mut long_ring {
+                        lr.push(&m, fps, Instant::now(), &mut saves);
                     }
                     if let Some(ring) = &mut ring {
                         ring.push(m);
@@ -338,10 +351,33 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
                 // Clips still waiting for their sound get what there is.
                 if let Some(ring) = ring.take() {
                     for (ask, items) in asked.ready(&ring, roles.len(), Instant::now() + Asked::WAIT) {
-                        save(ask, items, &layout, &roles);
+                        save(&mut saves, ask, items, &layout, &roles);
                     }
                 }
             }
+            Some(Command::LongClip(Some(cfg))) => match &mut long_ring {
+                Some(lr) => lr.set_window(cfg.window_secs),
+                None => match crate::long_clip::DiskRing::new(cfg, &layout, &roles, crate::long_clip::DEFAULT_SEGMENT_SECS) {
+                    Ok(lr) => long_ring = Some(lr),
+                    Err(e) => eprintln!("couldn't start long clip buffer: {e:#}"),
+                },
+            },
+            Some(Command::SetLongClipWindow(window)) => {
+                if let Some(lr) = &mut long_ring {
+                    lr.set_window(window);
+                }
+            }
+            Some(Command::LongClip(None)) => {
+                if let Some(lr) = long_ring.take() {
+                    lr.stop_and_drain(&mut saves);
+                }
+            }
+            Some(Command::SaveLongClip { out, seconds, done }) => match &mut long_ring {
+                None => {
+                    let _ = done.send(Err(anyhow!("long clip buffer isn't running")));
+                }
+                Some(lr) => lr.request_save(out, seconds, done, Instant::now(), &mut saves),
+            },
             Some(Command::SaveClip { out, seconds, done }) => match ring.as_ref() {
                 None => {
                     let _ = done.send(Err(anyhow!("clipping isn't running")));
@@ -349,7 +385,7 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
                 Some(ring) => match ring.newest_video() {
                     Some(end) => asked.0.push(Ask { out, seconds, done, end, until: Instant::now() + Asked::WAIT }),
                     // No picture yet: nothing to wait for (`write_clip` says so).
-                    None => save(Ask { out, seconds, done, end: 0.0, until: Instant::now() }, Vec::new(), &layout, &roles),
+                    None => save(&mut saves, Ask { out, seconds, done, end: 0.0, until: Instant::now() }, Vec::new(), &layout, &roles),
                 },
             },
             Some(Command::Record(file)) => {
@@ -389,7 +425,7 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
         }
         if let Some(ring) = &mut ring {
             for (ask, items) in asked.ready(ring, roles.len(), Instant::now()) {
-                save(ask, items, &layout, &roles);
+                save(&mut saves, ask, items, &layout, &roles);
             }
             ring.hold = asked.hold();
         }
@@ -398,13 +434,19 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
         {
             r.finish_ending();
         }
+        if let Some(lr) = &mut long_ring {
+            lr.tick(Instant::now(), &mut saves);
+        }
     }
     // The capture stopped (its sound is all in): clips still waiting get
     // what there is.
     if let Some(ring) = &ring {
         for (ask, items) in asked.ready(ring, roles.len(), Instant::now() + Asked::WAIT) {
-            save(ask, items, &layout, &roles);
+            save(&mut saves, ask, items, &layout, &roles);
         }
+    }
+    if let Some(lr) = long_ring.take() {
+        lr.stop_and_drain(&mut saves);
     }
     if let Some(s) = stream.take() {
         s.stop();
@@ -428,7 +470,7 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
 // ---------------------------------------------------------------------------
 
 /// A recording being written, straight to its file.
-struct Recording {
+pub(crate) struct Recording {
     file: PathBuf,
     /// Its tracks: those the capture started with (see [`recording_tracks`]).
     layout: Layout,
@@ -457,11 +499,27 @@ struct Ending {
 impl Recording {
     fn new(file: PathBuf, layout: &Layout, roles: &[Role]) -> Self {
         let (layout, place) = file_layout(layout, roles, &recording_tracks(roles));
+        Self::with_layout(file, layout, place)
+    }
+
+    pub(crate) fn with_layout(file: PathBuf, layout: Layout, place: Vec<Option<usize>>) -> Self {
         let tracks = layout.audio_tracks();
         Self { file, layout, place, writer: None, error: None, newest_video: None, sound: vec![None; tracks], ending: None }
     }
 
-    fn push(&mut self, media: &Media, fps: u32) {
+    pub(crate) fn newest_video(&self) -> Option<f64> {
+        self.newest_video
+    }
+
+    pub(crate) fn has_writer(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub(crate) fn sound_reached(&self, pts: f64) -> bool {
+        self.sound.iter().all(|s| s.is_some_and(|s| s + PACKET_SECS > pts))
+    }
+
+    pub(crate) fn push(&mut self, media: &Media, fps: u32) {
         if self.error.is_some() {
             return; // keep draining so capture never blocks on us
         }
@@ -527,7 +585,7 @@ impl Recording {
     }
 
     /// Finish the file: what went wrong first, if anything did.
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         let Some(w) = self.writer else {
             return Err(self.error.unwrap_or_else(|| anyhow!("nothing was recorded")));
         };

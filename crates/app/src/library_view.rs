@@ -864,7 +864,7 @@ impl App {
         self.permission_banner(ui);
         // The keys that save all of it, as said below.
         let save = self.settings.shortcuts.whole_clip().and_then(|a| self.shortcut_keys(a));
-        let len = crate::settings_ui::length_words(self.settings.replay_seconds);
+        let len = crate::settings_ui::length_words(self.settings.active_replay_seconds());
         let len = if len == "1 minute" { "minute".to_owned() } else { len };
         let avail = ui.available_rect_before_wrap();
         let born = theme::born(ui.ctx(), egui::Id::new("empty_state"));
@@ -885,10 +885,17 @@ impl App {
         cui.add_space(8.0);
         let key = save.as_ref().map(|k| ui_kit::key_text(k)).unwrap_or_else(|| "the shortcut".into());
         let state = self.rec_state;
+        let long = self.settings.long_clip.enabled;
         let text = if state.clipping {
-            format!("Clipping. Play as usual, and when something worth keeping happens, press {key} to save the last {len}.")
+            if long {
+                format!("Long clip is buffering on disk. When something worth keeping happens, press {key} to save up to the last {len}.")
+            } else {
+                format!("Clipping. Play as usual, and when something worth keeping happens, press {key} to save the last {len}.")
+            }
         } else if state.recording {
             "Recording. Stop it to see your recording here.".to_owned()
+        } else if long {
+            format!("Start long clip to record a rolling disk buffer. When something worth keeping happens, press {key} to save up to the last {len}.")
         } else {
             format!("Start clipping and play as usual. When something worth keeping happens, press {key} to save the last {len}.")
         };
@@ -899,7 +906,7 @@ impl App {
         });
         cui.add_space(18.0);
         // The row is as wide as its buttons, so it centres on them.
-        let start = (!self.rec_state.clipping && !self.rec_state.recording).then(|| Btn::primary("Start clipping").min_width(130.0));
+        let start = (!self.rec_state.clipping && !self.rec_state.recording).then(|| Btn::primary(if long { "Start long clip" } else { "Start clipping" }).min_width(130.0));
         let choose = Btn::normal("Choose what's recorded");
         let gap = 8.0;
         let row_w = choose.width(&cui) + start.as_ref().map_or(0.0, |b| b.width(&cui) + gap);
@@ -992,7 +999,7 @@ impl App {
             let secs = self.rec_started.map_or(0, |t| t.elapsed().as_secs());
             Self::progress_card(ui, rect, &format!("Recording {}", thumbs::format_duration(Duration::from_secs(secs))), "Recording", p.rec, None);
         } else {
-            let len = crate::settings_ui::length_words(self.settings.replay_seconds);
+            let len = crate::settings_ui::length_words(self.settings.active_replay_seconds());
             Self::progress_card(ui, rect, "Saving clip…", &format!("The last {len}"), p.live, None);
         }
     }

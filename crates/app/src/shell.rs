@@ -439,7 +439,12 @@ impl App {
         }
         if state.clipping {
             let alone = parts.is_empty();
-            parts.push((Mode::ReplayBuffer, p.live, "Clipping", alone.then(|| reach(self.settings.replay_seconds))));
+            if self.settings.long_clip.enabled {
+                let sub = crate::long_clip_ui::status_sub(self.clip_started, self.settings.long_clip.seconds);
+                parts.push((Mode::ReplayBuffer, crate::long_clip_ui::dot_color(p.dark), "Long clip", alone.then_some(sub)));
+            } else {
+                parts.push((Mode::ReplayBuffer, p.live, "Clipping", alone.then(|| reach(self.settings.replay_seconds))));
+            }
         }
         let title_font = theme::font(13.0, W::Semibold);
         let sub_font = theme::font(13.0, W::Medium);
@@ -480,20 +485,31 @@ impl App {
         } else {
             None
         };
+        let long = self.settings.long_clip.enabled;
+        let active_secs = self.settings.active_replay_seconds();
         let btn = if state.clipping {
-            Btn::new(Kind::Primary, if saving { "Saving…" } else { "Save clip" })
+            let label = if saving {
+                "Saving…"
+            } else if long {
+                "Save long clip"
+            } else {
+                "Save clip"
+            };
+            Btn::new(Kind::Primary, label)
                 // The keys that do the same: all that's kept.
                 .keys(self.settings.shortcuts.whole_clip().and_then(|a| self.shortcut_keys(a)))
-                .tip(format!("Save the last {}", crate::settings_ui::length_words(self.settings.replay_seconds)))
+                .tip(format!("Save the last {}", crate::settings_ui::length_words(active_secs)))
         } else if state.recording {
             Btn::new(Kind::Stop, "Stop recording").with_icon(egui_phosphor::fill::STOP).filled().keys(self.shortcut_keys(A::ToggleRecord)).tip("Stop and save the recording")
         } else if state.streaming {
             Btn::new(Kind::Live, "End stream").with_icon(egui_phosphor::fill::STOP).filled().tip("Stop streaming, everywhere it's going")
         } else {
-            Btn::new(Kind::Primary, "Start clipping").keys(self.shortcut_keys(A::ToggleBuffer)).tip(if paused {
+            let label = if long { "Start long clip" } else { "Start clipping" };
+            let where_note = if long { " on disk" } else { "" };
+            Btn::new(Kind::Primary, label).keys(self.shortcut_keys(A::ToggleBuffer)).tip(if paused {
                 "Steam is recording. Clip anyway: it stays on until Steam's next recording".to_owned()
             } else {
-                format!("Keep the last {} ready to save", crate::settings_ui::length_words(self.settings.replay_seconds))
+                format!("Keep the last {}{where_note} ready to save", crate::settings_ui::length_words(active_secs))
             })
         }
         .id("recorder_action");
@@ -628,7 +644,7 @@ impl App {
         };
         painter.rect_filled(square, 2, theme::fade(theme::mix(mark, Color32::WHITE, hv), alpha));
         let (what, keys) = match mode {
-            Mode::ReplayBuffer => ("Stop clipping", self.shortcut_keys(A::ToggleBuffer)),
+            Mode::ReplayBuffer => (if self.settings.long_clip.enabled { "Stop long clip (discards buffer)" } else { "Stop clipping" }, self.shortcut_keys(A::ToggleBuffer)),
             Mode::Record => ("Stop recording", self.shortcut_keys(A::ToggleRecord)),
             Mode::Stream => ("End stream", None),
         };
@@ -654,11 +670,15 @@ impl App {
         };
         // Starting clipping is the action itself while nothing runs.
         if state.clipping {
-            if Item::new("Stop clipping").icon(egui_phosphor::fill::STOP).keys(self.shortcut_keys(A::ToggleBuffer)).show(ui).clicked() {
+            let stop_label = if self.settings.long_clip.enabled { "Stop long clip" } else { "Stop clipping" };
+            if Item::new(stop_label).icon(egui_phosphor::fill::STOP).keys(self.shortcut_keys(A::ToggleBuffer)).show(ui).clicked() {
                 self.stop_clipping();
             }
-        } else if !state.idle() && Item::new("Start clipping").icon(egui_phosphor::fill::TIMER).keys(self.shortcut_keys(A::ToggleBuffer)).show(ui).clicked() {
-            self.start_replay_buffer();
+        } else if !state.idle() {
+            let start_label = if self.settings.long_clip.enabled { "Start long clip" } else { "Start clipping" };
+            if Item::new(start_label).icon(egui_phosphor::fill::TIMER).keys(self.shortcut_keys(A::ToggleBuffer)).show(ui).clicked() {
+                self.start_replay_buffer();
+            }
         }
         if state.recording {
             if main != Some(Mode::Record) && Item::new("Stop recording").icon(egui_phosphor::fill::STOP).keys(self.shortcut_keys(A::ToggleRecord)).show(ui).clicked() {
@@ -734,7 +754,8 @@ impl App {
             self.open_settings(crate::settings_ui::Pane::Streaming);
         }
         // How far back a clip reaches: while clipping, or for when it starts.
-        if !(state.clipping || state.idle()) {
+        // Long clip settings live exclusively in Settings -> Clipping.
+        if self.settings.long_clip.enabled || !(state.clipping || state.idle()) {
             return;
         }
         let words = crate::settings_ui::length_words(self.settings.replay_seconds);

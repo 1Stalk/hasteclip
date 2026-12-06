@@ -95,7 +95,7 @@ impl Pane {
     /// the heading), the others under their own.
     fn groups(self) -> &'static [&'static str] {
         match self {
-            Pane::Clipping => &["Clipping", "Saved sound", "Voice"],
+            Pane::Clipping => &["Clipping", "Saved sound", "Voice", crate::long_clip_ui::GROUP],
             Pane::Video => &["Video", "Motion", "File", "Capture"],
             Pane::Streaming => &["Streaming"],
             Pane::Clips => &["Clips", "Screenshots"],
@@ -126,6 +126,7 @@ impl Filter {
 fn group_matches(name: &str, f: &Filter) -> bool {
     match name {
         "Clipping" => f.shows(&["clip length", "replay buffer duration", "start clipping when hasteclip opens", "auto start", "memory"]) || f.shows(STEAM_WORDS),
+        g if g == crate::long_clip_ui::GROUP => f.shows(crate::long_clip_ui::SEARCH_WORDS),
         "Video" => f.shows(RESOLUTION_WORDS) || f.shows(SHAPE_WORDS),
         "Motion" => f.shows(FPS_WORDS) || capture::frame_blending() && f.shows(BLEND_WORDS),
         "File" => f.shows(CODEC_WORDS) || f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
@@ -311,6 +312,7 @@ impl App {
     fn settings_group(&mut self, ui: &mut egui::Ui, name: &str, f: &Filter) {
         match name {
             "Clipping" => self.clipping_group(ui, f),
+            g if g == crate::long_clip_ui::GROUP => crate::long_clip_ui::draw_group(self, ui, f),
             "Video" => self.video_group(ui, f),
             "Motion" => self.motion_group(ui, f),
             "File" => self.file_group(ui, f),
@@ -377,17 +379,18 @@ impl App {
         let heavy = capture::total_memory().is_some_and(|t| bytes > t as f64 / 4.0);
         let note = format!("Save clip keeps the last {}. About {} in memory.", length_words(self.settings.replay_seconds), human_bytes(bytes));
         let note = if heavy { format!("{note} That's over a quarter of this computer's memory: games may slow down.") } else { note };
+        let long_lock = self.settings.long_clip.enabled.then(|| "Disabled while Long clip (Experimental) is enabled".to_owned());
         ui_kit::list(ui, "clipping", |l| {
             if f.shows(&["clip length", "replay buffer duration", "memory"]) {
-                l.row(Row::new("Clip length").tip("Clip length", "How far back Save clip reaches. While clipping, that much is kept in memory, so a longer or sharper clip uses more of it.").note(note).warn(heavy), |ui| {
+                l.row(Row::new("Clip length").tip("Clip length", "How far back Save clip reaches. While clipping, that much is kept in memory, so a longer or sharper clip uses more of it.").note(note).warn(heavy).locked(long_lock.clone()), |ui| {
                     self.length_field(ui);
                 });
             }
             if f.shows(&["start clipping when hasteclip opens", "auto start"]) {
-                l.row(Row::new("Start clipping when HasteClip opens"), |ui| ui_kit::switch(ui, &mut self.settings.auto_start_buffer));
+                l.row(Row::new("Start clipping when HasteClip opens").locked(long_lock.clone()), |ui| ui_kit::switch(ui, &mut self.settings.auto_start_buffer));
             }
             if f.shows(STEAM_WORDS) {
-                l.row(Row::new("Pause while Steam records").tip("Pause while Steam records", STEAM_TIP).note(self.steam_note()), |ui| ui_kit::switch(ui, &mut self.settings.pause_for_steam));
+                l.row(Row::new("Pause while Steam records").tip("Pause while Steam records", STEAM_TIP).note(self.steam_note()).locked(long_lock), |ui| ui_kit::switch(ui, &mut self.settings.pause_for_steam));
             }
         });
     }
@@ -979,7 +982,7 @@ impl App {
     /// clipping keeps: all it keeps (it never does nothing).
     fn clip_shortfall(&self, action: ShortcutAction) -> Option<String> {
         let secs = self.settings.shortcuts.clip_secs(action)?;
-        let kept = self.settings.replay_seconds;
+        let kept = self.settings.active_replay_seconds();
         (secs > kept).then(|| format!("Saves {} until Clip length is longer", length_words(kept)))
     }
 
@@ -988,7 +991,7 @@ impl App {
     /// seconds), as Settings' Resolution offers a height of your own.
     fn clip_length_field(&mut self, ui: &mut egui::Ui, action: ShortcutAction) {
         let secs = self.settings.shortcuts.clip_secs(action);
-        let kept = self.settings.replay_seconds;
+        let kept = self.settings.active_replay_seconds();
         let mut choices = vec![Choice::new("Clip length").note(length_words(kept))];
         choices.extend(CLIP_LENGTHS.iter().map(|&s| Choice::new(length_words(s)).note(if s > kept { "longer than kept" } else { "" })));
         let now = match secs {
@@ -1492,7 +1495,7 @@ impl App {
     /// Expected size of `secs` of capture: video at the target bitrate plus every
     /// audio track the current sources record. The encoder aims for that bitrate
     /// on average, spending less on a still screen and more on fast motion.
-    fn estimated_bytes(&self, secs: f64) -> f64 {
+    pub(crate) fn estimated_bytes(&self, secs: f64) -> f64 {
         let tracks = capture::sources::track_layout(&self.capture_sources()).0.len() as f64;
         let bits_per_s = self.recording_mbps() as f64 * 1e6 + tracks * capture::AUDIO_BITRATE as f64;
         // ~1% for the container.

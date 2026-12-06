@@ -118,11 +118,12 @@ impl TimeField<'_> {
             };
             let events = ui.input(|i| i.events.clone());
             let mut done = false;
+            let max_digits = if self.max >= 360_000.0 { 7 } else { MAX_DIGITS };
             for ev in events {
                 match ev {
                     Event::Text(t) => {
                         for c in t.chars() {
-                            type_char(&mut e.typed, c, self.decimals);
+                            type_char(&mut e.typed, c, self.decimals, max_digits);
                         }
                     }
                     Event::Key { key, pressed: true, modifiers, .. } => {
@@ -230,8 +231,9 @@ impl TimeField<'_> {
         let mut runs = Vec::new();
         for (i, c) in padded.chars().enumerate() {
             let from_right = n - 1 - i;
-            // A colon before each pair of digits from the right.
-            if i > 0 && from_right % 2 == 1 {
+            // A colon before seconds (from_right == 1) and minutes (from_right == 3),
+            // so 3-digit hours like "1680000" display as "168:00:00".
+            if i > 0 && (from_right == 1 || from_right == 3) {
                 runs.push(Run { text: ":".into(), dim: i <= pad, part: None });
             }
             runs.push(Run { text: c.to_string(), dim: i < pad, part: Some((from_right / 2).min(2)) });
@@ -273,9 +275,9 @@ fn is_digits(t: &str) -> bool {
     t.chars().all(|c| c.is_ascii_digit() || c == '.') && t.matches('.').count() <= 1
 }
 
-/// Adds a typed character: digits up to h:mm:ss (and the decimals after a
-/// "."); anything else turns it into words.
-fn type_char(typed: &mut String, c: char, decimals: u8) {
+/// Adds a typed character: digits up to `max_digits` (and the decimals after
+/// a "."); anything else turns it into words.
+fn type_char(typed: &mut String, c: char, decimals: u8, max_digits: usize) {
     let c = if c == ',' { '.' } else { c };
     if c.is_control() || (typed.is_empty() && c.is_whitespace()) {
         return;
@@ -283,7 +285,7 @@ fn type_char(typed: &mut String, c: char, decimals: u8) {
     if is_digits(typed) {
         let (int, frac) = typed.split_once('.').map_or((typed.as_str(), None), |(a, b)| (a, Some(b)));
         match (c, frac) {
-            ('0'..='9', None) if int.len() >= MAX_DIGITS => return,
+            ('0'..='9', None) if int.len() >= max_digits => return,
             // No zeros in front: they'd only push the digits out of reach.
             ('0', None) if int.is_empty() => return,
             ('0'..='9', Some(f)) if f.len() >= decimals as usize => return,
@@ -336,6 +338,7 @@ pub fn parse_length(text: &str) -> Option<f64> {
         "" | "s" | "sec" | "secs" | "second" | "seconds" => Some(n),
         "m" | "min" | "mins" | "minute" | "minutes" => Some(n * 60.0),
         "h" | "hr" | "hour" | "hours" => Some(n * 3600.0),
+        "d" | "day" | "days" => Some(n * 86_400.0),
         _ => None,
     }
 }
@@ -345,9 +348,13 @@ mod tests {
     use super::*;
 
     fn typed(keys: &str, decimals: u8) -> String {
+        typed_with_limit(keys, decimals, MAX_DIGITS)
+    }
+
+    fn typed_with_limit(keys: &str, decimals: u8, max_digits: usize) -> String {
         let mut t = String::new();
         for c in keys.chars() {
-            type_char(&mut t, c, decimals);
+            type_char(&mut t, c, decimals, max_digits);
         }
         t
     }
@@ -382,6 +389,11 @@ mod tests {
         assert_eq!(read("5 min"), Some(300.0));
         assert_eq!(read("45s"), Some(45.0));
         assert_eq!(read("1h"), Some(3600.0));
+        assert_eq!(read("48h"), Some(48.0 * 3600.0));
+        assert_eq!(read("2d"), Some(48.0 * 3600.0));
+        assert_eq!(read("48:00:00"), Some(48.0 * 3600.0));
+        assert_eq!(read("1680000"), Some(168.0 * 3600.0));
+        assert_eq!(typed_with_limit("1680000", 0, 7), "1680000");
         assert_eq!(read("soon"), None);
     }
 
@@ -391,6 +403,7 @@ mod tests {
         assert_eq!(text(30.0, 0), "0:30");
         assert_eq!(text(1200.0, 0), "20:00");
         assert_eq!(text(3600.0, 0), "1:00:00");
+        assert_eq!(text(48.0 * 3600.0, 0), "48:00:00");
         assert_eq!(text(22.13, 2), "0:22.13");
         assert_eq!(text(2.3, 2), "0:02.30");
     }
