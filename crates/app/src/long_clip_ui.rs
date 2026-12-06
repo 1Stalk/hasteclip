@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::App;
 use crate::settings_ui::{Filter, length_words};
 use crate::theme::{self, W, icon};
-use crate::ui_kit::{self, Btn, Preset, Row, ValueField};
+use crate::ui_kit::{self, Btn, Item, Preset, Row, ValueField};
 
 /// Group title inside Settings → Clipping (kept at the bottom).
 pub(crate) const GROUP: &str = "Long clip (Experimental)";
@@ -234,5 +234,27 @@ fn length_field(app: &mut App, ui: &mut egui::Ui) {
     };
     if let Some(v) = field.show_time(ui) {
         app.settings.long_clip.seconds = v.round() as u32;
+    }
+}
+
+/// Replaces the recorder dropdown's "Clip length" submenu when Long clip is enabled.
+pub(crate) fn length_submenu(app: &mut App, ui: &mut egui::Ui) {
+    let words = length_words(app.settings.long_clip.seconds);
+    let mut picked = None;
+    ui_kit::submenu(ui, Item::new("Long clip length").icon(icon::TIMER).value(words), |ui| {
+        for secs in CHOICES {
+            if Item::new(length_words(secs)).check(app.settings.long_clip.seconds == secs).show(ui).clicked() {
+                picked = Some(secs);
+            }
+        }
+        ui_kit::menu_sep(ui);
+        if Item::new("Any length in Settings…").icon(icon::TEXT_T).show(ui).clicked() {
+            app.open_settings(crate::settings_ui::Pane::Clipping);
+            ui.close();
+        }
+    });
+    if let Some(secs) = picked {
+        app.settings.long_clip.seconds = secs;
+        ui.close();
     }
 }

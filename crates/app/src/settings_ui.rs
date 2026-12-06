@@ -983,7 +983,8 @@ impl App {
     fn clip_shortfall(&self, action: ShortcutAction) -> Option<String> {
         let secs = self.settings.shortcuts.clip_secs(action)?;
         let kept = self.settings.active_replay_seconds();
-        (secs > kept).then(|| format!("Saves {} until Clip length is longer", length_words(kept)))
+        let name = if self.settings.long_clip.enabled { "Long clip length" } else { "Clip length" };
+        (secs > kept).then(|| format!("Saves {} until {name} is longer", length_words(kept)))
     }
 
     /// How far back a Save clip shortcut reaches: Clip length (all that's
@@ -992,7 +993,8 @@ impl App {
     fn clip_length_field(&mut self, ui: &mut egui::Ui, action: ShortcutAction) {
         let secs = self.settings.shortcuts.clip_secs(action);
         let kept = self.settings.active_replay_seconds();
-        let mut choices = vec![Choice::new("Clip length").note(length_words(kept))];
+        let name = if self.settings.long_clip.enabled { "Long clip length" } else { "Clip length" };
+        let mut choices = vec![Choice::new(name).note(length_words(kept))];
         choices.extend(CLIP_LENGTHS.iter().map(|&s| Choice::new(length_words(s)).note(if s > kept { "longer than kept" } else { "" })));
         let now = match secs {
             None => Some(0),

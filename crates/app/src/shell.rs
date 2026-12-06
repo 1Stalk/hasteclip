@@ -754,8 +754,11 @@ impl App {
             self.open_settings(crate::settings_ui::Pane::Streaming);
         }
         // How far back a clip reaches: while clipping, or for when it starts.
-        // Long clip settings live exclusively in Settings -> Clipping.
-        if self.settings.long_clip.enabled || !(state.clipping || state.idle()) {
+        if !(state.clipping || state.idle()) {
+            return;
+        }
+        if self.settings.long_clip.enabled {
+            crate::long_clip_ui::length_submenu(self, ui);
             return;
         }
         let words = crate::settings_ui::length_words(self.settings.replay_seconds);
