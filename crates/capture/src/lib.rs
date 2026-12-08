@@ -25,6 +25,8 @@ pub mod monitor;
 pub use linux::monitor;
 pub mod mp4meta;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) mod mp4concat;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) mod mp4read;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod mp4file;
@@ -1777,17 +1779,33 @@ pub struct EncodeSettings {
 /// A replay clip being saved: what it shows is settled, the file is still
 /// being written. [`PendingClip::finish`] waits for it (seconds, for a long
 /// buffer), so call it off the UI and capture threads.
-pub struct PendingClip(Box<dyn FnOnce() -> anyhow::Result<PathBuf> + Send>);
+pub struct PendingClip {
+    finish: Box<dyn FnOnce() -> anyhow::Result<PathBuf> + Send>,
+    progress: Option<std::sync::Arc<long_clip::SaveProgress>>,
+}
 
 impl PendingClip {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) fn new(finish: impl FnOnce() -> anyhow::Result<PathBuf> + Send + 'static) -> Self {
-        Self(Box::new(finish))
+        Self { finish: Box::new(finish), progress: None }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn with_progress(
+        progress: std::sync::Arc<long_clip::SaveProgress>,
+        finish: impl FnOnce() -> anyhow::Result<PathBuf> + Send + 'static,
+    ) -> Self {
+        Self { finish: Box::new(finish), progress: Some(progress) }
+    }
+
+    /// Live progress and cancellation handle for disk-backed Long clip saves.
+    pub fn progress(&self) -> Option<std::sync::Arc<long_clip::SaveProgress>> {
+        self.progress.clone()
     }
 
     /// Wait for the clip to be written; its path.
     pub fn finish(self) -> anyhow::Result<PathBuf> {
-        (self.0)()
+        (self.finish)()
     }
 }
 

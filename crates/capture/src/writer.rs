@@ -203,7 +203,12 @@ pub(crate) enum Command {
     Replay(Option<f64>),
     LongClip(Option<crate::long_clip::StartConfig>),
     SetLongClipWindow(f64),
-    SaveLongClip { out: PathBuf, seconds: Option<f64>, done: Sender<Result<PathBuf>> },
+    SaveLongClip {
+        out: PathBuf,
+        seconds: Option<f64>,
+        progress: std::sync::Arc<crate::long_clip::SaveProgress>,
+        done: Sender<Result<PathBuf>>,
+    },
     /// Start recording into this file (hidden, partial: the caller gives it
     /// its name once it's done).
     Record(PathBuf),
@@ -357,7 +362,7 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
             }
             Some(Command::LongClip(Some(cfg))) => match &mut long_ring {
                 Some(lr) => lr.set_window(cfg.window_secs),
-                None => match crate::long_clip::DiskRing::new(cfg, &layout, &roles, crate::long_clip::DEFAULT_SEGMENT_SECS) {
+                None => match crate::long_clip::DiskRing::new(cfg, &layout, &roles, None) {
                     Ok(lr) => long_ring = Some(lr),
                     Err(e) => eprintln!("couldn't start long clip buffer: {e:#}"),
                 },
@@ -372,11 +377,12 @@ fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, 
                     lr.stop_and_drain(&mut saves);
                 }
             }
-            Some(Command::SaveLongClip { out, seconds, done }) => match &mut long_ring {
+            Some(Command::SaveLongClip { out, seconds, progress, done }) => match &mut long_ring {
                 None => {
+                    progress.mark_done();
                     let _ = done.send(Err(anyhow!("long clip buffer isn't running")));
                 }
-                Some(lr) => lr.request_save(out, seconds, done, Instant::now(), &mut saves),
+                Some(lr) => lr.request_save(out, seconds, progress, done, Instant::now(), &mut saves),
             },
             Some(Command::SaveClip { out, seconds, done }) => match ring.as_ref() {
                 None => {
@@ -478,6 +484,8 @@ pub(crate) struct Recording {
     place: Vec<Option<usize>>,
     /// Opened at the first keyframe, so the file opens on a clean picture.
     writer: Option<FileWriter>,
+    /// Temporary rolling segment (contiguous streaming mdat, no fsync stalls).
+    segment: bool,
     /// The first thing that went wrong: what's written up to it is kept.
     error: Option<anyhow::Error>,
     /// The newest picture written, and how far each track's sound has got
@@ -504,7 +512,12 @@ impl Recording {
 
     pub(crate) fn with_layout(file: PathBuf, layout: Layout, place: Vec<Option<usize>>) -> Self {
         let tracks = layout.audio_tracks();
-        Self { file, layout, place, writer: None, error: None, newest_video: None, sound: vec![None; tracks], ending: None }
+        Self { file, layout, place, writer: None, segment: false, error: None, newest_video: None, sound: vec![None; tracks], ending: None }
+    }
+
+    pub(crate) fn for_segment(file: PathBuf, layout: Layout, place: Vec<Option<usize>>) -> Self {
+        let tracks = layout.audio_tracks();
+        Self { file, layout, place, writer: None, segment: true, error: None, newest_video: None, sound: vec![None; tracks], ending: None }
     }
 
     pub(crate) fn newest_video(&self) -> Option<f64> {
@@ -530,7 +543,12 @@ impl Recording {
         }
         if self.writer.is_none() {
             let Media::Video { pts, key: true, .. } = media else { return };
-            match FileWriter::create(&self.file, &self.layout, *pts, fps, true) {
+            let opened = if self.segment {
+                FileWriter::create_segment(&self.file, &self.layout, *pts, fps)
+            } else {
+                FileWriter::create(&self.file, &self.layout, *pts, fps, true)
+            };
+            match opened {
                 Ok(w) => self.writer = Some(w),
                 Err(e) => {
                     self.error = Some(e);
@@ -586,10 +604,16 @@ impl Recording {
 
     /// Finish the file: what went wrong first, if anything did.
     pub(crate) fn finish(self) -> Result<()> {
+        self.finish_at(None)
+    }
+
+    /// Finish the file, optionally clamping the last video frame's duration to
+    /// `end_pts` (used when rotating rolling long-clip segments).
+    pub(crate) fn finish_at(self, end_pts: Option<f64>) -> Result<()> {
         let Some(w) = self.writer else {
             return Err(self.error.unwrap_or_else(|| anyhow!("nothing was recorded")));
         };
-        w.finish()?;
+        w.finish_at(end_pts)?;
         self.error.map_or(Ok(()), Err)
     }
 

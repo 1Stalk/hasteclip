@@ -57,13 +57,19 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Plain,
+    Fragmented,
+    Streaming,
+}
+
 pub(crate) struct FileWriter {
     path: PathBuf,
     spec: Spec,
     /// Capture time of the file's first frame; written as t=0.
     start: f64,
-    /// Recording (crash-safe fragments) rather than a clip.
-    live: bool,
+    mode: WriteMode,
     /// Opened at the first keyframe, which carries the parameter sets.
     mux: Option<Muxer>,
 }
@@ -71,7 +77,13 @@ pub(crate) struct FileWriter {
 impl FileWriter {
     pub(crate) fn create(path: &Path, layout: &Layout, start: f64, _fps: u32, live: bool) -> Result<Self> {
         let _ = std::fs::remove_file(path);
-        Ok(Self { path: path.to_path_buf(), spec: layout.spec.clone(), start, live, mux: None })
+        let mode = if live { WriteMode::Fragmented } else { WriteMode::Plain };
+        Ok(Self { path: path.to_path_buf(), spec: layout.spec.clone(), start, mode, mux: None })
+    }
+
+    pub(crate) fn create_segment(path: &Path, layout: &Layout, start: f64, _fps: u32) -> Result<Self> {
+        let _ = std::fs::remove_file(path);
+        Ok(Self { path: path.to_path_buf(), spec: layout.spec.clone(), start, mode: WriteMode::Streaming, mux: None })
     }
 
     pub(crate) fn append(&mut self, media: &Media) -> Result<()> {
@@ -82,7 +94,11 @@ impl FileWriter {
                         return Ok(());
                     }
                     let config = frame.0.config.clone().context("the encoder gave no video configuration")?;
-                    self.mux = Some(Muxer::create(&self.path, &self.spec, config, self.live)?);
+                    self.mux = Some(match self.mode {
+                        WriteMode::Plain => Muxer::create(&self.path, &self.spec, config, false)?,
+                        WriteMode::Fragmented => Muxer::create(&self.path, &self.spec, config, true)?,
+                        WriteMode::Streaming => Muxer::create_streaming(&self.path, &self.spec, config)?,
+                    });
                 }
                 self.mux.as_mut().unwrap().video(frame.0.data.clone(), pts - self.start, *key)
             }
@@ -103,8 +119,13 @@ impl FileWriter {
     }
 
     pub(crate) fn finish(self) -> Result<()> {
+        self.finish_at(None)
+    }
+
+    pub(crate) fn finish_at(self, end_pts: Option<f64>) -> Result<()> {
+        let start = self.start;
         match self.mux {
-            Some(mux) => mux.finish().with_context(|| format!("couldn't finish {}", self.path.display())),
+            Some(mux) => mux.finish_at(end_pts.map(|e| e - start)).with_context(|| format!("couldn't finish {}", self.path.display())),
             None => bail!("nothing was recorded"),
         }
     }

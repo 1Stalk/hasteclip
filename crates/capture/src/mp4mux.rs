@@ -140,6 +140,9 @@ impl Track {
 
 enum Mode {
     Fragmented { sequence: u32, moov_at: u64, moofs: Vec<u64> },
+    /// Single contiguous `mdat` streamed directly to disk, `moov` at EOF,
+    /// no `moof` fragments and no `sync_all` stalls (rolling ring segments).
+    Streaming { mdat_at: u64 },
     /// (track index, data) in arrival order; chunk = run of one track.
     Plain { samples: Vec<(usize, Data)> },
 }
@@ -195,6 +198,37 @@ impl Muxer {
                 *at = moov_at;
             }
         }
+        Ok(mux)
+    }
+
+    /// A non-fragmented streaming file: writes samples sequentially into one
+    /// contiguous `mdat` box and appends `moov` at EOF on finish, avoiding
+    /// `moof` relabelling and `sync_all` stalls for temporary ring segments.
+    pub(crate) fn create_streaming(path: &Path, spec: &Spec, video: VideoConfig) -> Result<Self> {
+        let file = File::create(path).with_context(|| format!("can't create {}", path.display()))?;
+        let video_ts = video_timescale(spec.fps);
+        let mut tracks = vec![Track::new(1, true, video_ts, "Video".into())];
+        for (i, title) in spec.audio_titles.iter().enumerate() {
+            tracks.push(Track::new(i as u32 + 2, false, AUDIO_RATE, title.clone()));
+        }
+        let mut mux = Self {
+            file: BufWriter::with_capacity(2 << 20, file),
+            pos: 0,
+            spec: spec.clone(),
+            video,
+            audio_next: vec![None; spec.audio_titles.len()],
+            tracks,
+            mode: Mode::Streaming { mdat_at: 0 },
+            held: None,
+            frames: 0,
+        };
+        let ftyp = mux.ftyp();
+        mux.write(&ftyp)?;
+        let mdat_at = mux.pos;
+        mux.write(&1u32.to_be_bytes())?;
+        mux.write(b"mdat")?;
+        mux.write(&0u64.to_be_bytes())?;
+        mux.mode = Mode::Streaming { mdat_at };
         Ok(mux)
     }
 
@@ -260,6 +294,15 @@ impl Muxer {
                     self.flush_fragment()?;
                 }
             }
+            Mode::Streaming { .. } => {
+                if track == 0 && sync && self.tracks[0].pending_duration() >= (FRAGMENT_SECS * self.tracks[0].timescale) as u64 {
+                    self.flush_streaming()?;
+                }
+                self.tracks[track].pending.push((data, dur, sync, shown_after));
+                if track == 0 && self.tracks[0].pending_duration() >= (4 * FRAGMENT_SECS * self.tracks[0].timescale) as u64 {
+                    self.flush_streaming()?;
+                }
+            }
         }
         Ok(())
     }
@@ -321,12 +364,70 @@ impl Muxer {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<()> {
-        if let Some((data, _, sync)) = self.held.take() {
-            let dur = self.frame_ticks();
+    /// Append every pending sample directly into the single contiguous `mdat`
+    /// box without `moof` overhead or forced disk flushes.
+    fn flush_streaming(&mut self) -> Result<()> {
+        if self.tracks.iter().all(|t| t.pending.is_empty()) {
+            return Ok(());
+        }
+        for i in 0..self.tracks.len() {
+            let pending = std::mem::take(&mut self.tracks[i].pending);
+            if pending.is_empty() {
+                continue;
+            }
+            let t = &mut self.tracks[i];
+            t.chunks.push((self.pos, pending.len() as u32));
+            for (data, dur, sync, shown_after) in &pending {
+                t.sizes.push(data.len() as u32);
+                t.durations.push(*dur);
+                t.decode_time += *dur as u64;
+                if t.video && *sync {
+                    t.syncs.push(t.sizes.len() as u32);
+                }
+                if t.video && self.spec.reorder > 0 {
+                    t.shown_after.push(*shown_after);
+                }
+            }
+            for (data, ..) in &pending {
+                self.file.write_all(data)?;
+                self.pos += data.len() as u64;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn finish(self) -> Result<()> {
+        self.finish_at(None)
+    }
+
+    /// Finish the file. When `end_t` is given (relative to file start, e.g.
+    /// the next segment's keyframe PTS), the last held video frame gets its
+    /// exact duration up to `end_t` so concatenated segments stay drift-free.
+    pub(crate) fn finish_at(mut self, end_t: Option<f64>) -> Result<()> {
+        if let Some((data, prev_tick, sync)) = self.held.take() {
+            let dur = match end_t {
+                Some(t) => {
+                    let end_tick = (t * self.tracks[0].timescale as f64).round() as i64;
+                    (end_tick - prev_tick).max(1) as u32
+                }
+                None => self.frame_ticks(),
+            };
             self.push(0, data, dur, sync, 0)?;
         }
         match std::mem::replace(&mut self.mode, Mode::Plain { samples: Vec::new() }) {
+            Mode::Streaming { mdat_at } => {
+                self.mode = Mode::Streaming { mdat_at };
+                self.flush_streaming()?;
+                let mdat_size = self.pos - mdat_at;
+                self.file.seek(SeekFrom::Start(mdat_at + 8))?;
+                self.file.write_all(&mdat_size.to_be_bytes())?;
+                self.file.seek(SeekFrom::Start(self.pos))?;
+                let moov = self.moov(false);
+                self.write(&moov)?;
+                self.file.flush()?;
+                return Ok(());
+            }
             Mode::Fragmented { sequence, moov_at, moofs } => {
                 self.mode = Mode::Fragmented { sequence, moov_at, moofs: Vec::new() };
                 self.flush_fragment()?;
@@ -1048,6 +1149,36 @@ mod tests {
         let kinds: Vec<[u8; 4]> = top_level(&bytes).iter().map(|b| b.0).collect();
         assert_eq!(kinds, [*b"ftyp", *b"moov", *b"mdat"]);
         check_tables(&bytes);
+    }
+
+    #[test]
+    fn streaming_segment_has_single_mdat_and_exact_end_duration() {
+        let path = std::env::temp_dir().join(format!("hc-mux-stream-{}.mp4", std::process::id()));
+        let mut m = Muxer::create_streaming(&path, &spec(false), avc()).unwrap();
+        let mut next_audio = 0i64;
+        for n in 0..120 {
+            let t = n as f64 / 60.0;
+            m.video(Arc::from(vec![n as u8; 10 + n % 7]), t, n % 60 == 0).unwrap();
+            while (next_audio as f64) / 48_000.0 <= t {
+                for track in 0..2 {
+                    m.audio(track, Arc::from(vec![0xA0 + track as u8; 20]), next_audio).unwrap();
+                }
+                next_audio += 1024;
+            }
+        }
+        // Last frame is at 119/60; next segment starts at 2.05s (extra 50ms gap).
+        m.finish_at(Some(2.05)).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let kinds: Vec<[u8; 4]> = top_level(&bytes).iter().map(|b| b.0).collect();
+        assert_eq!(kinds, [*b"ftyp", *b"mdat", *b"moov"]);
+        check_tables(&bytes);
+        let moov = top_level(&bytes).into_iter().find(|b| &b.0 == b"moov").unwrap();
+        let mdhd = find(&bytes[moov.1..moov.1 + moov.2], &[b"moov", b"trak", b"mdia", b"mdhd"]).unwrap();
+        let dur = be32(mdhd, 16);
+        assert_eq!(dur, (2.05 * 90_000.0f64).round() as u32, "exact end_t video duration");
+        let idx = crate::mp4read::Index::read(&path).unwrap();
+        assert_eq!(idx.samples.len(), 120);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

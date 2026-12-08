@@ -53,6 +53,10 @@ pub enum Evt {
     /// streaming, any of them). The UI syncs its own state to this so the two
     /// can never drift apart.
     State(capture::Running),
+    /// Live progress and cancellation handle for an in-flight Long clip save.
+    SaveProgress(Arc<capture::long_clip::SaveProgress>),
+    /// A Long clip save was cancelled by the user.
+    SaveCancelled,
     Saved(PathBuf),
     /// A screenshot is saved here, and was copied (or not).
     Shot(PathBuf, bool),
@@ -252,9 +256,15 @@ impl CaptureService {
                     // thread, so this one is free for the next save at once.
                     Cmd::SaveClip(dir, details, secs) => match recorder.save_clip_of(&dir, secs) {
                         Ok(pending) => {
+                            if let Some(progress) = pending.progress() {
+                                send(&evt_tx, Evt::SaveProgress(progress));
+                            }
                             let evt_tx = evt_tx.clone();
                             thread::spawn(move || match pending.finish() {
                                 Ok(path) => send(&evt_tx, Evt::Saved(landed(path, details))),
+                                Err(e) if capture::long_clip::is_cancelled_error(&e) => {
+                                    send(&evt_tx, Evt::SaveCancelled);
+                                }
                                 Err(e) => {
                                     eprintln!("saving a clip failed: {e:#}");
                                     send(&evt_tx, Evt::Error(describe(&e)));

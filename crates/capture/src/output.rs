@@ -82,11 +82,14 @@ pub(crate) fn destination(file: &Path, dir: Option<&Path>) -> PathBuf {
 /// Into a folder on another drive (the clips folder changed during a
 /// recording), a rename can't go: it's copied there and the original deleted.
 pub(crate) fn finish_rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if std::time::Instant::now() < deadline && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e)
+                if std::time::Instant::now() < deadline
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {

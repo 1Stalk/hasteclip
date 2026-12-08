@@ -83,6 +83,13 @@ pub(crate) struct SendFormat(pub CFRetained<CMFormatDescription>);
 unsafe impl Send for SendFormat {}
 unsafe impl Sync for SendFormat {}
 
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Clip,
+    Live,
+    Segment,
+}
+
 pub(crate) struct FileWriter {
     writer: Retained<AVAssetWriter>,
     video: Retained<AVAssetWriterInput>,
@@ -93,10 +100,21 @@ pub(crate) struct FileWriter {
     fps: u32,
     path: PathBuf,
     audio_titles: Vec<String>,
+    /// Temporary rolling segments skip `mp4meta::name_tracks` because the
+    /// stitched output writes final handler names directly.
+    skip_track_naming: bool,
 }
 
 impl FileWriter {
     pub(crate) fn create(path: &Path, layout: &Layout, start: f64, fps: u32, live: bool) -> Result<Self> {
+        Self::create_with_mode(path, layout, start, fps, if live { WriteMode::Live } else { WriteMode::Clip })
+    }
+
+    pub(crate) fn create_segment(path: &Path, layout: &Layout, start: f64, fps: u32) -> Result<Self> {
+        Self::create_with_mode(path, layout, start, fps, WriteMode::Segment)
+    }
+
+    fn create_with_mode(path: &Path, layout: &Layout, start: f64, fps: u32, mode: WriteMode) -> Result<Self> {
         let _ = std::fs::remove_file(path);
         let file_type = match path.extension().and_then(|e| e.to_str()) {
             Some("mov") => unsafe { AVFileTypeQuickTimeMovie },
@@ -107,12 +125,20 @@ impl FileWriter {
             let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
             let writer = AVAssetWriter::initWithURL_fileType_error(AVAssetWriter::alloc(), &url, file_type)
                 .map_err(|e| anyhow!("can't create {}: {}", path.display(), e.localizedDescription()))?;
-            if live {
-                // Fragments every second: a crash loses at most the last one.
-                writer.setMovieFragmentInterval(CMTime::new(1, 1));
-            } else {
-                // Clips are short; index up front so they start instantly when streamed.
-                writer.setShouldOptimizeForNetworkUse(true);
+            match mode {
+                WriteMode::Live => {
+                    // Fragments every second: a crash loses at most the last one.
+                    writer.setMovieFragmentInterval(CMTime::new(1, 1));
+                }
+                WriteMode::Clip => {
+                    // Clips are short; index up front so they start instantly when streamed.
+                    writer.setShouldOptimizeForNetworkUse(true);
+                }
+                WriteMode::Segment => {
+                    // Rolling segment: single contiguous mdat + moov at EOF without
+                    // fragment boxes or a faststart rewrite pass.
+                    writer.setShouldOptimizeForNetworkUse(false);
+                }
             }
             let video = passthrough_input(AVMediaTypeVideo.context("video media type")?, &layout.video_format.0);
             if !writer.canAddInput(&video) {
@@ -144,6 +170,7 @@ impl FileWriter {
                 fps,
                 path: path.to_path_buf(),
                 audio_titles: layout.audio_titles.clone(),
+                skip_track_naming: matches!(mode, WriteMode::Segment),
             })
         }
     }
@@ -215,7 +242,14 @@ impl FileWriter {
                 bail!("couldn't finish the file: {}", writer_error(&self.writer));
             }
         }
+        if self.skip_track_naming {
+            return Ok(());
+        }
         crate::mp4meta::name_tracks(&self.path, "Video", &self.audio_titles)
+    }
+
+    pub(crate) fn finish_at(self, _end_pts: Option<f64>) -> Result<()> {
+        self.finish()
     }
 }
 

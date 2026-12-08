@@ -139,7 +139,7 @@ pub(crate) fn draw_group(app: &mut App, ui: &mut egui::Ui, f: &Filter) {
     });
     let bytes = app.estimated_bytes(f64::from(app.settings.long_clip.seconds));
     let len_note = format!(
-        "Keeps the last {} on disk in rolling 1-minute segments (up to {} of disk space). Nothing is saved to your library until you save manually; stopping discards the buffer.",
+        "Keeps the last {} on disk in rolling segments (up to {} of disk space). Nothing is saved to your library until you save manually; stopping discards the buffer.",
         length_words(app.settings.long_clip.seconds),
         format_bytes(bytes),
     );
@@ -177,7 +177,7 @@ pub(crate) fn draw_group(app: &mut App, ui: &mut egui::Ui, f: &Filter) {
                         .kid()
                         .tip(
                             "Buffer folder",
-                            "Where temporary rolling 1-minute segments are written while Long clip runs. Defaults to your Clips folder.",
+                            "Where temporary rolling disk segments are written while Long clip runs. For fastest saves, put this on a different drive than your Clips folder.",
                         )
                         .note("Where temporary rolling segments live while Long clip runs")
                         .locked(app.rec_state.clipping.then(|| "Stop long clip to change its buffer folder".to_owned())),
@@ -257,4 +257,110 @@ pub(crate) fn length_submenu(app: &mut App, ui: &mut egui::Ui) {
         app.settings.long_clip.seconds = secs;
         ui.close();
     }
+}
+
+fn format_eta(secs: f64) -> String {
+    if !secs.is_finite() || secs < 1.0 {
+        return "<1s left".into();
+    }
+    let s = secs.round() as u64;
+    if s < 60 {
+        format!("~{s}s left")
+    } else if s < 3600 {
+        format!("~{}m {}s left", s / 60, s % 60)
+    } else {
+        format!("~{}h {}m left", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// Library placeholder card for an in-flight Long clip save, showing live
+/// byte progress, throughput, ETA, and an inline Cancel button.
+pub(crate) fn saving_card(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    progress: &capture::long_clip::SaveProgress,
+    default_window_secs: u32,
+    color: Color32,
+) {
+    let p = theme::pal(ui);
+    let thumb = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.width() * 9.0 / 16.0));
+    let time = ui.input(|i| i.time);
+
+    let cancelled = progress.is_cancelled();
+    let frac = progress.fraction();
+    let title = if cancelled {
+        "Cancelling…".to_owned()
+    } else {
+        match progress.phase() {
+            capture::long_clip::SavePhase::Preparing => "Preparing long clip…".to_owned(),
+            capture::long_clip::SavePhase::Copying => match frac {
+                Some(f) => format!("Saving long clip… {:.0}%", f * 100.0),
+                None => "Saving long clip…".to_owned(),
+            },
+            capture::long_clip::SavePhase::Finalizing => "Finalizing MP4…".to_owned(),
+        }
+    };
+
+    {
+        let painter = ui.painter();
+        painter.rect_filled(thumb, ui_kit::RADIUS, p.raise);
+        let tg = painter.layout_no_wrap(title, theme::font(13.5, W::Semibold), p.text);
+        let w = tg.size().x + 18.0;
+        let c = thumb.center();
+        crate::shell::status_dot(painter, egui::Pos2::new(c.x - w / 2.0 + 4.0, c.y), color, time);
+        painter.galley(egui::Pos2::new(c.x - w / 2.0 + 18.0, c.y - tg.size().y / 2.0), tg, p.text);
+
+        if let Some(f) = frac {
+            let bar = egui::Rect::from_min_max(egui::Pos2::new(thumb.left(), thumb.bottom() - 3.0), thumb.max);
+            painter.rect_filled(bar, 0, theme::fade(p.text, 0.15));
+            painter.rect_filled(
+                egui::Rect::from_min_max(bar.min, egui::Pos2::new(bar.left() + bar.width() * f.clamp(0.0, 1.0), bar.bottom())),
+                0,
+                p.text,
+            );
+        }
+    }
+
+    if !cancelled {
+        let btn_area = egui::Rect::from_min_max(
+            egui::Pos2::new(thumb.left() + 8.0, thumb.top() + 8.0),
+            egui::Pos2::new(thumb.right() - 8.0, thumb.top() + 36.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(btn_area), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                if Btn::normal("Cancel").small().show(ui).clicked() {
+                    progress.cancel();
+                }
+            });
+        });
+    }
+
+    let span_secs = progress.requested_secs().unwrap_or(default_window_secs);
+    let caption = format!("The last {}", length_words(span_secs));
+    let done = progress.bytes_done();
+    let total = progress.bytes_total();
+    let detail = if cancelled {
+        "Cleaning up partial file…".to_owned()
+    } else if matches!(progress.phase(), capture::long_clip::SavePhase::Finalizing) {
+        "Writing MP4 index…".to_owned()
+    } else if total > 0 && done > 0 {
+        let elapsed = progress.elapsed().as_secs_f64().max(0.05);
+        let rate_bps = done as f64 / elapsed;
+        let rate_mbps = rate_bps / (1024.0 * 1024.0);
+        let rem = total.saturating_sub(done) as f64 / rate_bps.max(1.0);
+        format!("{} / {} · {:.0} MB/s · {}", format_bytes(done as f64), format_bytes(total as f64), rate_mbps, format_eta(rem))
+    } else if total > 0 {
+        format!("0 MB / {}", format_bytes(total as f64))
+    } else {
+        "Scanning segments…".to_owned()
+    };
+
+    {
+        let painter = ui.painter();
+        painter.text(egui::Pos2::new(rect.left() + 2.0, thumb.bottom() + 9.0), egui::Align2::LEFT_TOP, caption, theme::font(13.5, W::Medium), p.text);
+        let detail_galley = painter.layout_job(ui_kit::single_line_job(&detail, theme::font(12.5, W::Regular), p.text3, (rect.width() - 4.0).max(40.0)));
+        painter.galley(egui::Pos2::new(rect.left() + 2.0, thumb.bottom() + 29.0), detail_galley, p.text3);
+    }
+
+    ui.ctx().request_repaint_after(Duration::from_millis(150));
 }

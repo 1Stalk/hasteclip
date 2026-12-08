@@ -999,6 +999,12 @@ impl App {
             let secs = self.rec_started.map_or(0, |t| t.elapsed().as_secs());
             Self::progress_card(ui, rect, &format!("Recording {}", thumbs::format_duration(Duration::from_secs(secs))), "Recording", p.rec, None);
         } else {
+            let save_idx = n.saturating_sub(usize::from(self.rec_state.recording));
+            if let Some(progress) = self.long_saves.get(save_idx).cloned() {
+                let color = crate::long_clip_ui::dot_color(ui.visuals().dark_mode);
+                crate::long_clip_ui::saving_card(ui, rect, &progress, self.settings.long_clip.seconds, color);
+                return;
+            }
             let len = crate::settings_ui::length_words(self.settings.active_replay_seconds());
             Self::progress_card(ui, rect, "Saving clip…", &format!("The last {len}"), p.live, None);
         }

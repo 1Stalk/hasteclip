@@ -5,7 +5,9 @@
 //! merge cleanly with minimal hooks.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Prefix for temporary rolling buffer directories inside `.writing/`.
 pub const BUFFER_PREFIX: &str = "long_";
@@ -16,6 +18,128 @@ pub const BUFFER_PREFIX: &str = "long_";
 pub struct Config {
     pub window_secs: u32,
     pub buffer_dir: Option<PathBuf>,
+}
+
+/// Current stage of an in-flight Long clip save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavePhase {
+    Preparing,
+    Copying,
+    Finalizing,
+}
+
+/// Live progress and cancellation handle for a Long clip save.
+pub struct SaveProgress {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub(crate) stitch: crate::mp4concat::StitchProgress,
+    requested_secs: Option<u32>,
+    started: Instant,
+    done: AtomicBool,
+}
+
+impl SaveProgress {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn new(requested_secs: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            stitch: crate::mp4concat::StitchProgress::default(),
+            requested_secs,
+            started: Instant::now(),
+            done: AtomicBool::new(false),
+        })
+    }
+
+    pub fn bytes_done(&self) -> u64 {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.stitch.bytes_done.load(Ordering::Relaxed)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
+    pub fn bytes_total(&self) -> u64 {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.stitch.bytes_total.load(Ordering::Relaxed)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
+    pub fn phase(&self) -> SavePhase {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            match self.stitch.phase.load(Ordering::Relaxed) {
+                crate::mp4concat::PHASE_COPYING => SavePhase::Copying,
+                crate::mp4concat::PHASE_FINALIZING => SavePhase::Finalizing,
+                _ => SavePhase::Preparing,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            SavePhase::Preparing
+        }
+    }
+
+    /// Fraction in `0.0..=1.0` once total bytes are known.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.bytes_total();
+        if total == 0 {
+            return None;
+        }
+        Some((self.bytes_done() as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub fn requested_secs(&self) -> Option<u32> {
+        self.requested_secs
+    }
+
+    pub fn cancel(&self) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        self.stitch.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.stitch.is_cancelled()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn mark_done(&self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether `err` represents a user-initiated Long clip save cancellation.
+pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        err.chain().any(|cause| cause.is::<crate::mp4concat::Cancelled>())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
@@ -56,14 +180,31 @@ mod ring {
 
     use anyhow::{Context, Result, anyhow, bail};
 
+    use super::SaveProgress;
     use crate::mixer::RATE;
+    use crate::mp4concat::{self, Cancelled, InputSegment, PHASE_FINALIZING};
     use crate::writer::{Command, Layout, Media, Recording, Role, SOUND_WAIT, file_layout, recording_tracks};
 
-    /// Length of each rolling segment on disk (seconds).
-    pub(crate) const DEFAULT_SEGMENT_SECS: f64 = 60.0;
     /// Maximum time a manual long-clip save waits for a natural keyframe boundary
     /// before rotating the active segment at the newest video frame.
     const SAVE_KEYFRAME_WAIT: Duration = Duration::from_millis(1500);
+
+    /// Choose rolling segment duration based on the configured window length.
+    /// Keeps file counts small on multi-day windows (e.g. 15 min -> ~156 files
+    /// for 39h instead of 2,340) while keeping worst-case over-retention tiny.
+    pub(crate) fn adaptive_segment_secs(window_secs: f64) -> f64 {
+        if window_secs <= 1_800.0 {
+            60.0
+        } else if window_secs <= 7_200.0 {
+            180.0
+        } else if window_secs <= 21_600.0 {
+            300.0
+        } else if window_secs <= 86_400.0 {
+            600.0
+        } else {
+            900.0
+        }
+    }
 
     #[derive(Clone)]
     pub(crate) struct StartConfig {
@@ -89,23 +230,33 @@ mod ring {
     }
 
     /// Ask the writer behind `tx` to stitch and save the rolling long-clip buffer
-    /// into `dir`. No fixed timeout on `recv`: stitching tens of gigabytes on a
-    /// slow drive can take longer than 5 minutes.
+    /// into `dir`. Returns a `PendingClip` with live progress & cancellation.
     pub(crate) fn request_save(tx: &Sender<Command>, dir: &Path, ext: &str, seconds: Option<u32>) -> Result<crate::PendingClip> {
         let out = new_clip_path(dir, ext);
         let partial = crate::output::in_progress(&out);
         let (done_tx, done_rx) = mpsc::channel();
-        let seconds = seconds.filter(|s| *s > 0).map(f64::from);
-        tx.send(Command::SaveLongClip { out: partial.clone(), seconds, done: done_tx })
+        let req_secs = seconds.filter(|s| *s > 0);
+        let progress = SaveProgress::new(req_secs);
+        let seconds = req_secs.map(f64::from);
+        tx.send(Command::SaveLongClip { out: partial.clone(), seconds, progress: progress.clone(), done: done_tx })
             .map_err(|_| anyhow!("the capture stopped unexpectedly"))?;
-        Ok(crate::PendingClip::new(move || {
-            let result = done_rx.recv().map_err(|_| anyhow!("the capture stopped before saving finished"))?;
-            if let Err(e) = result {
-                let _ = std::fs::remove_file(&partial);
-                return Err(e);
-            }
-            crate::output::finish_rename(&partial, &out).context("couldn't finish saving the long clip")?;
-            Ok(out)
+        let wait_progress = progress.clone();
+        Ok(crate::PendingClip::with_progress(progress, move || {
+            let outcome = (|| -> Result<PathBuf> {
+                let result = done_rx.recv().map_err(|_| anyhow!("the capture stopped before saving finished"))?;
+                if let Err(e) = result {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(e);
+                }
+                if wait_progress.is_cancelled() {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(Cancelled.into());
+                }
+                crate::output::finish_rename(&partial, &out).context("couldn't finish saving the long clip")?;
+                Ok(out)
+            })();
+            wait_progress.mark_done();
+            outcome
         }))
     }
 
@@ -121,6 +272,7 @@ mod ring {
 
     struct SegmentFile {
         path: PathBuf,
+        #[allow(dead_code)]
         dir: Arc<TempDir>,
     }
 
@@ -179,6 +331,7 @@ mod ring {
         rec: Recording,
         ready: Arc<SegmentReady>,
         cut_pts: f64,
+        start_frame: i64,
         cut_frame: i64,
         until: Instant,
     }
@@ -186,6 +339,7 @@ mod ring {
     struct PendingLongSave {
         out: PathBuf,
         seconds: Option<f64>,
+        progress: Arc<SaveProgress>,
         done: Sender<Result<PathBuf>>,
         until: Instant,
     }
@@ -194,6 +348,7 @@ mod ring {
         temp_dir: Arc<TempDir>,
         ext: String,
         window_secs: f64,
+        fixed_segment_secs: Option<f64>,
         segment_secs: f64,
         seg_layout: Layout,
         seg_place: Vec<Option<usize>>,
@@ -202,29 +357,32 @@ mod ring {
         closing: Vec<ClosingSegment>,
         completed: VecDeque<Segment>,
         pending_saves: Vec<PendingLongSave>,
-        finisher_tx: Option<Sender<(Recording, Arc<SegmentReady>)>>,
+        finisher_tx: Option<Sender<(Recording, f64, Arc<SegmentReady>)>>,
         finisher_thread: Option<JoinHandle<()>>,
     }
 
     impl DiskRing {
-        pub(crate) fn new(cfg: StartConfig, layout: &Layout, roles: &[Role], segment_secs: f64) -> Result<Self> {
+        pub(crate) fn new(cfg: StartConfig, layout: &Layout, roles: &[Role], segment_secs: Option<f64>) -> Result<Self> {
             let dir = new_buffer_dir(&cfg.buffer_base).context("couldn't create long clip buffer folder")?;
             let temp_dir = Arc::new(TempDir { path: dir });
             let (seg_layout, seg_place) = file_layout(layout, roles, &recording_tracks(roles));
-            let (finisher_tx, finisher_rx) = mpsc::channel::<(Recording, Arc<SegmentReady>)>();
+            let (finisher_tx, finisher_rx) = mpsc::channel::<(Recording, f64, Arc<SegmentReady>)>();
             let finisher_thread = thread::Builder::new()
                 .name("long-clip-finisher".into())
                 .spawn(move || {
-                    while let Ok((rec, ready)) = finisher_rx.recv() {
-                        ready.complete(rec.finish());
+                    while let Ok((rec, cut_pts, ready)) = finisher_rx.recv() {
+                        ready.complete(rec.finish_at(Some(cut_pts)));
                     }
                 })
                 .context("couldn't start long clip finisher thread")?;
+            let window_secs = cfg.window_secs.max(1.0);
+            let seg_len = segment_secs.unwrap_or_else(|| adaptive_segment_secs(window_secs)).max(0.5);
             let mut ring = Self {
                 temp_dir,
                 ext: if cfg.ext == "mov" { "mov".into() } else { "mp4".into() },
-                window_secs: cfg.window_secs.max(1.0),
-                segment_secs: segment_secs.max(0.5),
+                window_secs,
+                fixed_segment_secs: segment_secs.map(|s| s.max(0.5)),
+                segment_secs: seg_len,
                 seg_layout,
                 seg_place,
                 next_id: 0,
@@ -243,12 +401,15 @@ mod ring {
             self.next_id += 1;
             let path = self.temp_dir.path.join(format!("seg_{:06}.{}", self.next_id, self.ext));
             let file = Arc::new(SegmentFile { path: path.clone(), dir: self.temp_dir.clone() });
-            let rec = Recording::with_layout(path, self.seg_layout.clone(), self.seg_place.clone());
+            let rec = Recording::for_segment(path, self.seg_layout.clone(), self.seg_place.clone());
             self.active = Some(ActiveSegment { file, rec, start: None });
         }
 
         pub(crate) fn set_window(&mut self, window_secs: f64) {
             self.window_secs = window_secs.max(1.0);
+            if self.fixed_segment_secs.is_none() {
+                self.segment_secs = adaptive_segment_secs(self.window_secs);
+            }
             if let Some(latest) = self.latest_pts() {
                 self.prune(latest);
             }
@@ -268,7 +429,7 @@ mod ring {
             match media {
                 Media::Audio { packet, .. } => {
                     for c in &mut self.closing {
-                        if packet.frame < c.cut_frame {
+                        if packet.frame >= c.start_frame && packet.frame < c.cut_frame {
                             c.rec.push(media, fps);
                         }
                     }
@@ -310,8 +471,9 @@ mod ring {
             };
             if a.rec.newest_video().is_some() {
                 let ready = SegmentReady::new();
+                let start_frame = (start * RATE as f64).round() as i64;
                 let cut_frame = (cut_pts * RATE as f64).round() as i64;
-                self.closing.push(ClosingSegment { rec: a.rec, ready: ready.clone(), cut_pts, cut_frame, until: now + SOUND_WAIT });
+                self.closing.push(ClosingSegment { rec: a.rec, ready: ready.clone(), cut_pts, start_frame, cut_frame, until: now + SOUND_WAIT });
                 self.completed.push_back(Segment { file: a.file, start, end: cut_pts, ready });
             }
             self.dispatch_saves(cut_pts, saves);
@@ -328,14 +490,24 @@ mod ring {
             self.rotate(end, now, saves);
         }
 
-        pub(crate) fn request_save(&mut self, out: PathBuf, seconds: Option<f64>, done: Sender<Result<PathBuf>>, now: Instant, saves: &mut Vec<JoinHandle<()>>) {
+        pub(crate) fn request_save(
+            &mut self,
+            out: PathBuf,
+            seconds: Option<f64>,
+            progress: Arc<SaveProgress>,
+            done: Sender<Result<PathBuf>>,
+            now: Instant,
+            saves: &mut Vec<JoinHandle<()>>,
+        ) {
             let has_active_video = self.active.as_ref().is_some_and(|a| a.rec.newest_video().is_some());
             if !has_active_video && self.completed.is_empty() {
                 let _ = done.send(Err(anyhow!("no buffered footage yet — give it a second")));
                 return;
             }
-            self.pending_saves.push(PendingLongSave { out, seconds, done, until: now + SAVE_KEYFRAME_WAIT });
-            if !has_active_video && let Some(now_pts) = self.completed.back().map(|s| s.end) {
+            self.pending_saves.push(PendingLongSave { out, seconds, progress, done, until: now + SAVE_KEYFRAME_WAIT });
+            if !has_active_video
+                && let Some(now_pts) = self.completed.back().map(|s| s.end)
+            {
                 self.dispatch_saves(now_pts, saves);
             }
         }
@@ -352,6 +524,10 @@ mod ring {
                 return;
             }
             for ask in self.pending_saves.drain(..) {
+                if ask.progress.is_cancelled() {
+                    let _ = ask.done.send(Err(Cancelled.into()));
+                    continue;
+                }
                 let want = ask.seconds.map_or(self.window_secs, |s| s.min(self.window_secs));
                 let cutoff = now_pts - want;
                 let mut chosen: Vec<Segment> = self.completed.iter().filter(|seg| seg.end > cutoff + 1e-6).cloned().collect();
@@ -365,9 +541,8 @@ mod ring {
                     continue;
                 }
                 let layout = self.seg_layout.clone();
-                let ext = self.ext.clone();
                 saves.push(thread::spawn(move || {
-                    let _ = ask.done.send(stitch_long_clip(&ask.out, &chosen, &layout, &ext));
+                    let _ = ask.done.send(stitch_long_clip(&ask.out, chosen, &layout, ask.progress));
                 }));
             }
             saves.retain(|h| !h.is_finished());
@@ -389,7 +564,7 @@ mod ring {
                 let sound_done = !c.rec.has_writer() || c.rec.sound_reached(c.cut_pts);
                 if now >= c.until || sound_done {
                     if let Some(tx) = &self.finisher_tx {
-                        let _ = tx.send((c.rec, c.ready));
+                        let _ = tx.send((c.rec, c.cut_pts, c.ready));
                     }
                 } else {
                     stay.push(c);
@@ -404,7 +579,7 @@ mod ring {
             }
             for c in self.closing.drain(..) {
                 if let Some(tx) = &self.finisher_tx {
-                    let _ = tx.send((c.rec, c.ready));
+                    let _ = tx.send((c.rec, c.cut_pts, c.ready));
                 }
             }
             drop(self.active.take());
@@ -415,9 +590,12 @@ mod ring {
         }
     }
 
-    fn stitch_long_clip(out: &Path, segments: &[Segment], layout: &Layout, ext: &str) -> Result<PathBuf> {
-        let mut ready_segments = Vec::new();
+    fn stitch_long_clip(out: &Path, segments: Vec<Segment>, layout: &Layout, progress: Arc<SaveProgress>) -> Result<PathBuf> {
+        let mut ready_segments = Vec::with_capacity(segments.len());
         for seg in segments {
+            if progress.is_cancelled() {
+                return Err(Cancelled.into());
+            }
             seg.ready.wait()?;
             if std::fs::metadata(&seg.file.path).is_ok_and(|m| m.len() > 0) {
                 ready_segments.push(seg);
@@ -426,77 +604,43 @@ mod ring {
         if ready_segments.is_empty() {
             bail!("no buffered footage yet — give it a second");
         }
+        if progress.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+
         if ready_segments.len() == 1 {
-            std::fs::copy(&ready_segments[0].file.path, out).context("couldn't copy long clip")?;
+            let seg = ready_segments.pop().unwrap();
+            let len = std::fs::metadata(&seg.file.path).map_or(0, |m| m.len());
+            // Windows/Linux streaming segments already carry final handler names
+            // and comments, so a same-filesystem hard link is instant and zero-copy.
+            #[cfg(not(target_os = "macos"))]
+            {
+                if std::fs::hard_link(&seg.file.path, out).is_ok() {
+                    progress.stitch.bytes_total.store(len, Ordering::Relaxed);
+                    progress.stitch.bytes_done.store(len, Ordering::Relaxed);
+                    progress.stitch.phase.store(PHASE_FINALIZING, Ordering::Relaxed);
+                    return Ok(out.to_path_buf());
+                }
+            }
+            mp4concat::copy_with_progress(&seg.file.path, out, &progress.stitch).context("couldn't copy long clip")?;
+            #[cfg(target_os = "macos")]
+            {
+                crate::mp4meta::name_tracks(out, "Video", layout.audio_titles())?;
+            }
             return Ok(out.to_path_buf());
         }
 
-        let temp_dir = &ready_segments[0].file.dir.path;
-        static LIST_SEQ: AtomicU64 = AtomicU64::new(1);
-        let list_name = format!("concat_{}.txt", LIST_SEQ.fetch_add(1, Ordering::Relaxed));
-        let list_path = temp_dir.join(&list_name);
-        struct RemoveOnDrop(PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let _guard = RemoveOnDrop(list_path.clone());
+        let inputs: Vec<InputSegment> = ready_segments
+            .into_iter()
+            .map(|seg| {
+                let path = seg.file.path.clone();
+                let keep_alive: Arc<dyn Send + Sync> = seg.file;
+                InputSegment { path, keep_alive: Some(keep_alive) }
+            })
+            .collect();
 
-        let mut list_body = String::new();
-        let mut total_bytes: u64 = 0;
-        for seg in &ready_segments {
-            total_bytes += std::fs::metadata(&seg.file.path).map_or(0, |m| m.len());
-            let name = seg.file.path.file_name().context("missing segment name")?.to_string_lossy();
-            let escaped = name.replace('\'', "'\\''");
-            list_body.push_str(&format!("file '{escaped}'\n"));
-        }
-        std::fs::write(&list_path, list_body).context("couldn't write concat list")?;
-
-        let mut cmd = ffmpeg_concat_cmd();
-        cmd.current_dir(temp_dir)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", &list_name, "-map", "0", "-c", "copy"]);
-        let comment = layout.comment();
-        if !comment.is_empty() {
-            cmd.args(["-metadata", &format!("comment={comment}")]);
-        }
-        cmd.args(["-metadata:s:v:0", "handler_name=Video"]);
-        for (i, title) in layout.audio_titles().iter().enumerate() {
-            cmd.args([format!("-metadata:s:a:{i}"), format!("handler_name={title}")]);
-        }
-        if total_bytes <= 256 * 1024 * 1024 {
-            cmd.args(["-movflags", "+faststart"]);
-        }
-        let fmt = if ext == "mov" { "mov" } else { "mp4" };
-        cmd.args(["-f", fmt]).arg(out);
-
-        let output = cmd.output().context("couldn't run ffmpeg to save long clip")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = stderr.trim();
-            if msg.is_empty() {
-                bail!("ffmpeg couldn't stitch long clip (exit {})", output.status);
-            }
-            bail!("ffmpeg couldn't stitch long clip: {msg}");
-        }
+        mp4concat::stitch(out, inputs, layout.audio_titles(), layout.comment(), &progress.stitch)?;
         Ok(out.to_path_buf())
-    }
-
-    fn ffmpeg_concat_cmd() -> std::process::Command {
-        let bundled = std::env::current_exe()
-            .ok()
-            .and_then(|exe| Some(exe.parent()?.join("ffmpeg").with_extension(std::env::consts::EXE_EXTENSION)))
-            .filter(|p| p.is_file());
-        #[allow(unused_mut)]
-        let mut cmd = std::process::Command::new(bundled.as_deref().unwrap_or(Path::new("ffmpeg")));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
-        }
-        cmd
     }
 
     #[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
@@ -535,8 +679,13 @@ mod ring {
                 let mut out = Vec::new();
                 let mut off = 0;
                 while off + 8 <= b.len() {
-                    let size = u32::from_be_bytes(b[off..off + 4].try_into().unwrap()) as usize;
-                    out.push((b[off + 4..off + 8].try_into().unwrap(), &b[off + 8..off + size]));
+                    let mut size = u32::from_be_bytes(b[off..off + 4].try_into().unwrap()) as usize;
+                    let mut hdr = 8;
+                    if size == 1 {
+                        size = u64::from_be_bytes(b[off + 8..off + 16].try_into().unwrap()) as usize;
+                        hdr = 16;
+                    }
+                    out.push((b[off + 4..off + 8].try_into().unwrap(), &b[off + hdr..off + size]));
                     off += size;
                 }
                 out
@@ -560,6 +709,15 @@ mod ring {
                     Some((name, u32::from_be_bytes(stsz[8..12].try_into().unwrap())))
                 })
                 .collect()
+        }
+
+        #[test]
+        fn adaptive_segments_scale_with_window() {
+            assert_eq!(adaptive_segment_secs(600.0), 60.0);
+            assert_eq!(adaptive_segment_secs(3600.0), 180.0);
+            assert_eq!(adaptive_segment_secs(4.0 * 3600.0), 300.0);
+            assert_eq!(adaptive_segment_secs(12.0 * 3600.0), 600.0);
+            assert_eq!(adaptive_segment_secs(48.0 * 3600.0), 900.0);
         }
 
         #[test]
@@ -610,7 +768,7 @@ mod ring {
             let layout = Layout { spec };
             let roles = vec![Role::Mix, Role::Own { in_mix: true, late: false }];
             let cfg = StartConfig { buffer_base: dir.clone(), ext: "mp4".into(), window_secs: 6.0 };
-            let mut lr = DiskRing::new(cfg, &layout, &roles, 2.0).unwrap();
+            let mut lr = DiskRing::new(cfg, &layout, &roles, Some(2.0)).unwrap();
             let temp_path = lr.temp_dir.path.clone();
             let mut saves = Vec::new();
 
@@ -622,7 +780,8 @@ mod ring {
 
             let out = dir.join("longclip_out.mp4");
             let (done_tx, done_rx) = mpsc::channel();
-            lr.request_save(out.clone(), None, done_tx, Instant::now(), &mut saves);
+            let progress = SaveProgress::new(None);
+            lr.request_save(out.clone(), None, progress.clone(), done_tx, Instant::now(), &mut saves);
             feed_disk_ring(&mut lr, 601..=760, 2, &mut saves);
             std::thread::sleep(Duration::from_millis(50));
             lr.tick(Instant::now() + Duration::from_secs(2), &mut saves);
@@ -630,6 +789,7 @@ mod ring {
             let saved = done_rx.recv_timeout(Duration::from_secs(15)).expect("save timed out").expect("stitch failed");
             assert_eq!(saved, out);
             assert!(out.exists());
+            assert_eq!(progress.fraction(), Some(1.0));
 
             let index = crate::mp4read::Index::read(&out).expect("output should be a valid non-fragmented MP4");
             assert_eq!(index.samples.len(), 420, "expected 7 seconds (420 frames) covering the 6s window");
@@ -662,18 +822,20 @@ mod ring {
             std::fs::create_dir_all(&dir).unwrap();
 
             let cfg = StartConfig { buffer_base: dir.clone(), ext: "mp4".into(), window_secs: 60.0 };
-            let mut lr = DiskRing::new(cfg, &capture_writer_layout(), &[Role::Mix], 10.0).unwrap();
+            let mut lr = DiskRing::new(cfg, &capture_writer_layout(), &[Role::Mix], Some(10.0)).unwrap();
             let temp_path = lr.temp_dir.path.clone();
             let mut saves = Vec::new();
 
             feed_disk_ring(&mut lr, 0..=90, 1, &mut saves);
             let out = dir.join("single_longclip.mp4");
             let (done_tx, done_rx) = mpsc::channel();
-            lr.request_save(out.clone(), None, done_tx, Instant::now(), &mut saves);
+            let progress = SaveProgress::new(None);
+            lr.request_save(out.clone(), None, progress.clone(), done_tx, Instant::now(), &mut saves);
             feed_disk_ring(&mut lr, 91..=150, 1, &mut saves);
             lr.tick(Instant::now() + Duration::from_secs(2), &mut saves);
 
             done_rx.recv_timeout(Duration::from_secs(10)).expect("save timed out").expect("single segment save failed");
+            assert_eq!(progress.fraction(), Some(1.0));
             let index = crate::mp4read::Index::read(&out).unwrap();
             assert_eq!(index.samples.len(), 120);
 
@@ -681,7 +843,10 @@ mod ring {
             for h in saves {
                 let _ = h.join();
             }
+            // Output hardlink survives temp buffer directory deletion!
             assert!(!temp_path.exists());
+            assert!(out.exists());
+            assert_eq!(crate::mp4read::Index::read(&out).unwrap().samples.len(), 120);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -692,7 +857,7 @@ mod ring {
             std::fs::create_dir_all(&dir).unwrap();
 
             let cfg = StartConfig { buffer_base: dir.clone(), ext: "mp4".into(), window_secs: 60.0 };
-            let mut lr = DiskRing::new(cfg.clone(), &capture_writer_layout(), &[Role::Mix], 2.0).unwrap();
+            let mut lr = DiskRing::new(cfg.clone(), &capture_writer_layout(), &[Role::Mix], Some(2.0)).unwrap();
             let temp1 = lr.temp_dir.path.clone();
             let mut saves = Vec::new();
             feed_disk_ring(&mut lr, 0..=150, 1, &mut saves);
@@ -700,12 +865,12 @@ mod ring {
             lr.stop_and_drain(&mut saves);
             assert!(!temp1.exists(), "stopping without saving must delete temp dir");
 
-            let mut lr2 = DiskRing::new(cfg, &capture_writer_layout(), &[Role::Mix], 2.0).unwrap();
+            let mut lr2 = DiskRing::new(cfg, &capture_writer_layout(), &[Role::Mix], Some(2.0)).unwrap();
             let temp2 = lr2.temp_dir.path.clone();
             feed_disk_ring(&mut lr2, 0..=150, 1, &mut saves);
             let out = dir.join("immediate_stop_save.mp4");
             let (done_tx, done_rx) = mpsc::channel();
-            lr2.request_save(out.clone(), None, done_tx, Instant::now(), &mut saves);
+            lr2.request_save(out.clone(), None, SaveProgress::new(None), done_tx, Instant::now(), &mut saves);
             lr2.stop_and_drain(&mut saves);
             for h in saves {
                 let _ = h.join();
@@ -714,6 +879,36 @@ mod ring {
             assert!(crate::mp4read::Index::read(&out).unwrap().samples.len() >= 120);
             assert!(!temp2.exists(), "temp dir must be cleaned up after in-flight save finishes");
 
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn disk_ring_save_cancellation_cleans_up() {
+            let dir = std::env::temp_dir().join(format!("hc-diskring-cancel-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let cfg = StartConfig { buffer_base: dir.clone(), ext: "mp4".into(), window_secs: 60.0 };
+            let mut lr = DiskRing::new(cfg, &capture_writer_layout(), &[Role::Mix], Some(2.0)).unwrap();
+            let mut saves = Vec::new();
+            feed_disk_ring(&mut lr, 0..=240, 1, &mut saves);
+
+            let out = dir.join("cancelled_longclip.mp4");
+            let (done_tx, done_rx) = mpsc::channel();
+            let progress = SaveProgress::new(None);
+            progress.cancel();
+            lr.request_save(out.clone(), None, progress, done_tx, Instant::now(), &mut saves);
+            feed_disk_ring(&mut lr, 241..=300, 1, &mut saves);
+            lr.tick(Instant::now() + Duration::from_secs(2), &mut saves);
+
+            let err = done_rx.recv_timeout(Duration::from_secs(10)).expect("save timed out").unwrap_err();
+            assert!(super::super::is_cancelled_error(&err));
+            assert!(!out.exists());
+
+            lr.stop_and_drain(&mut saves);
+            for h in saves {
+                let _ = h.join();
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

@@ -144,8 +144,13 @@ fn parse_video(mdia: &[u8]) -> Result<Index> {
     let stsc = child(stbl, b"stsc").context("no stsc")?;
     let runs: Vec<(u32, u32)> = (0..be32(&stsc[4..]) as usize).map(|i| (be32(&stsc[8 + 12 * i..]), be32(&stsc[12 + 12 * i..]))).collect();
     let mut sample_offsets = Vec::with_capacity(count);
+    let mut run_idx = 0usize;
     for (chunk, &base) in offsets.iter().enumerate() {
-        let n = runs.iter().rev().find(|r| r.0 as usize <= chunk + 1).map_or(0, |r| r.1);
+        let chunk_num = chunk as u32 + 1;
+        while run_idx + 1 < runs.len() && runs[run_idx + 1].0 <= chunk_num {
+            run_idx += 1;
+        }
+        let n = runs.get(run_idx).filter(|r| r.0 <= chunk_num).map_or(0, |r| r.1);
         let mut off = base;
         for _ in 0..n {
             if sample_offsets.len() == count {
@@ -276,8 +281,48 @@ mod tests {
         let index = Index::read(&path);
         let _ = std::fs::remove_file(&path);
         let index = index.unwrap();
-        assert!(matches!(index.codec, TrackCodec::Av1 { .. }));
+        match &index.codec {
+            TrackCodec::Av1 { .. } => {}
+            _ => panic!("expected AV1"),
+        }
         assert_eq!((index.width, index.height, index.samples.len()), (640, 360, 12));
         assert_eq!(index.keyframes(), [0, 6]);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn linear_stsc_cursor_handles_many_varying_chunks() {
+        use std::sync::Arc;
+        let path = std::env::temp_dir().join(format!("hc-mp4read-stsc-{}.mp4", std::process::id()));
+        let spec = crate::mp4mux::Spec {
+            width: 640,
+            height: 360,
+            fps: 60,
+            audio_titles: vec!["Mix".into()],
+            audio_bitrate: 192_000,
+            comment: String::new(),
+            mov: false,
+            reorder: 0,
+        };
+        let cfg = crate::mp4mux::VideoConfig::Avc(crate::mp4mux::AvcConfig {
+            sps: vec![0x67, 100, 0, 40, 1, 2],
+            pps: vec![0x68, 3, 4],
+        });
+        let mut m = crate::mp4mux::Muxer::create_streaming(&path, &spec, cfg).unwrap();
+        // Force varying frames-per-chunk across 10 seconds with irregular keyframes.
+        for n in 0..600 {
+            let key = n == 0 || n == 60 || n == 125 || n == 187 || n == 250 || n == 311 || n == 372 || n == 435 || n == 500 || n == 563;
+            m.video(Arc::from(vec![0u8, 0, 0, 2, if key { 0x65 } else { 0x41 }, (n & 0xFF) as u8]), n as f64 / 60.0, key).unwrap();
+        }
+        m.finish().unwrap();
+
+        let idx = Index::read(&path).unwrap();
+        assert_eq!(idx.samples.len(), 600);
+        let raw = std::fs::read(&path).unwrap();
+        for (i, s) in idx.samples.iter().enumerate() {
+            let b = &raw[s.offset as usize..s.offset as usize + s.size as usize];
+            assert_eq!(b[5], (i & 0xFF) as u8, "sample {i} offset accurate");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -569,6 +569,8 @@ struct App {
     /// Clips being written: replay clips still saving, and a stopped recording
     /// being finished. Each shows a placeholder card until it lands.
     saving: usize,
+    /// In-flight disk-backed Long clip saves with live byte progress and cancel.
+    long_saves: Vec<std::sync::Arc<capture::long_clip::SaveProgress>>,
     settings: RecordSettings,
     /// Last-saved settings JSON, to persist only when something changed.
     saved_settings: String,
@@ -910,6 +912,7 @@ impl App {
             health: None,
             health_at: None,
             saving: 0,
+            long_saves: Vec::new(),
             settings,
             saved_settings,
             persist_settings: !std::env::vars_os().any(|(k, _)| {
@@ -3470,8 +3473,18 @@ impl App {
                         self.refresh_clips();
                     }
                 }
+                Evt::SaveProgress(progress) => {
+                    self.long_saves.push(progress);
+                    self.long_saves.retain(|p| !p.is_done());
+                }
+                Evt::SaveCancelled => {
+                    self.saving = self.saving.saturating_sub(1);
+                    self.long_saves.retain(|p| !p.is_done());
+                    self.toast_icon(egui_phosphor::regular::X_CIRCLE, "Long clip save cancelled");
+                }
                 Evt::Saved(path) => {
                     self.saving = self.saving.saturating_sub(1);
+                    self.long_saves.retain(|p| !p.is_done());
                     // A new clip is never hidden in a folded Today.
                     self.folded.set(chrono::Local::now().date_naive(), false);
                     // Scrub frames ready before it's opened.
@@ -3500,6 +3513,7 @@ impl App {
                     // A start failure is followed by Evt::State(None); a save failure
                     // leaves us still buffering. So just surface the message.
                     self.saving = self.saving.saturating_sub(1);
+                    self.long_saves.retain(|p| !p.is_done());
                     self.toast_error(e);
                 }
                 Evt::Notice(e) => self.toast_error(e),
